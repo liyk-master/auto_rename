@@ -104,7 +104,8 @@ class Yun139Uploader:
         self.delete_after = delete_after
         self.generate_strm = generate_strm
 
-        # 初始化 Media Tracker 上传器
+        # 初始化 Media Tracker 上传器（推方向，受独立的 upload_enabled 开关控制，
+        # 与 [media_tracker] enabled 的 WS 收方向互不影响）
         self.media_tracker_uploader = None
         if media_tracker_config and media_tracker_config.get("upload_enabled", False):
             try:

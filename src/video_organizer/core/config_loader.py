@@ -209,9 +209,16 @@ DEFAULT_CONFIG = {
         "app_mode": True,
         "max_concurrent": 3,  # 并发处理数，建议根据CPU核心数调整（推荐：CPU核心数 * 2）
         "max_queue_size": 10000,  # 队列最大容量，防止内存溢出
-        # 上传配置
-        "upload_enabled": False,  # 是否启用上传到 media_tracker
-        "upload_cloud": "cloud-1",  # 云盘标识
+        # 推方向（把上传成功的信息推回 MediaTracker）的独立开关，默认关闭。
+        # 与上方 enabled 无关：enabled 管 WS 收方向（接收 new_media 事件后秒传），
+        # upload_enabled 管推方向（POST /api/upload），两者可单独开启。
+        "upload_enabled": False,  # 是否在上传成功后推送文件信息到 media_tracker
+        "upload_cloud": "139",  # 推给 MediaTracker 的 cloud 字段（存为 cloud_type）
+        "upload_timeout": 30,  # 推送 Media Tracker 的单次请求超时（秒）
+        "upload_max_retries": 3,  # 推送总尝试次数（>=1，含首次；Media Tracker 连 TMDB 不顺时重试用）
+        "upload_retry_delay": 5.0,  # 每次重试之间的固定退避（秒）
+        "upload_export_failures": True,  # 重试用尽仍失败时是否导出到 JSON 待手动补投
+        "upload_failed_export_path": "data/media_tracker_failed.json",  # 失败清单文件路径
         "emya_import": False,  # 是否在秒传成功后触发 emya 入库（需同时启用 [emya_db]）
         "generate_strm": True,  # 是否在秒传后生成 STRM 文件（独立于 [yun139] generate_strm）
     },
@@ -336,6 +343,8 @@ def _config_to_dict(config: configparser.ConfigParser) -> Dict[str, Any]:
                 if key in default_options:
                     if isinstance(default_options[key], bool):
                         config_dict[section][key] = config[section].getboolean(key)
+                    elif isinstance(default_options[key], float):
+                        config_dict[section][key] = config[section].getfloat(key)
                     elif isinstance(default_options[key], int):
                         config_dict[section][key] = config[section].getint(key)
                     elif isinstance(default_options[key], list):

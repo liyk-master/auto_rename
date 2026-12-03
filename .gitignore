@@ -57,6 +57,9 @@ venv.bak/
 # Project specific
 config.ini
 src/video_organizer/config.ini
+# 配置备份（手工/脚本改配置时产生的 *.bak-时间戳）
+config.ini.bak*
+*.ini.bak*
 *.log
 *.log.*
 *.nfo

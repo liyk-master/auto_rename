@@ -142,6 +142,42 @@
     ⚠️ **字幕扫描仍必须用原路径**：copy 副本在 `data/hash_wash/` 下、旁边没有字幕，
     故 `p123/yun139.upload_video` 新增 `subtitle_scan_path` 参数（不传则回落 `file_path`）；
     emya 入库的 `file_size` 同样改用 `upload_path` 的大小（云端存的是洗码后那份）
+- **Media Tracker 推送重试/失败导出** (`[media_tracker]`,139 上传成功后推送 `/api/upload`):
+  - ⚠️ **收/推两个方向是两个独立开关**，不要合并：
+    `enabled` 只管 WebSocket **收方向**（接收 MediaTracker 的 `new_media` 事件后
+    秒传到 139，`main.py:812`）；`upload_enabled`（默认 **False**）只管**推方向**
+    （本地上传成功后把文件信息推回 MediaTracker）。只收事件、不想回写 MediaTracker
+    数据时保持 `upload_enabled = False`；旧版本（`71dbfd5`~）就是两个开关，
+    历史上曾被临时合并成 `enabled` 一键两用，已恢复
+  - `upload_cloud`（默认 `139`）—— 提交给 MediaTracker `/api/upload` 的 `cloud`
+    字段，最终存为 `media.cloud_type`（`string(50)`，**自由标签，接口不校验取值**）。
+    本项目约定用 `139`/`189`，与 `_save_rapid_json` 产出的 `data/139_rapid/*.json`、
+    TG 频道消息里的 `cloud` 保持一致即可；`cloud-1` 只是 MediaTracker 文档里的示例值
+  - `upload_max_retries`（默认 3，总尝试次数）/ `upload_retry_delay`（默认 5 秒固定退避，
+    类型为 float，支持 `2.5` 这类小数）/ `upload_timeout`（默认 30s）
+  - ⚙ **重试只给「重试有意义」的失败**（`_upload_once` 返回第三个值 `retryable`）：
+    超时 / 连接异常 / 5xx / 408 / 429 / 接口返回非 0 业务码（MT 自己查 TMDB 不顺）
+    → 固定退避重试；其余 4xx（401/400 这类鉴权/参数错）**只请求一次**，重试不会
+    成功，直接导出。sha256 长度不对 / 文件名为空既不请求也不导出
+  - ⚙ `time.sleep` 在业务线程里（只调一次 `time.sleep(retry_delay)` 两次尝试之间），
+    默认最坏阻塞 `retry_delay × (max_retries-1)` = 10s/文件，会占着上传 worker 槽；
+    Media Tracker 长时间不可用时可临时调小 `upload_max_retries`
+  - `upload_export_failures`（默认 True）：重试用尽仍失败 → 追加到
+    `upload_failed_export_path`（默认 `data/media_tracker_failed.json`，JSON 数组，按 sha256
+    去重、超 `MAX_FAILED_RECORDS`(5000) 条按 FIFO 丢弃最旧；补推成功会从清单里移除，
+    **不受该开关限制**，否则关掉导出后历史条目永远清不掉）
+  - ⚙ **清单相对路径锁在项目根**（`resolve_runtime_path()`）：`data/...` 这类相对配置
+    不再随进程 CWD 漂移，否则「服务一种 CWD + 手动脚本另一种 CWD」会各写一份清单、
+    补投时看不到服务写的条目。frozen 打包无 `src/` 布局时才回落 CWD
+  - ⚙ **写入加双层锁**：进程内 `threading.Lock` + 清单旁 `<文件名>.lock`（`O_EXCL`
+    创建，不依赖第三方库）。服务在跑同时手动补投时不会互相覆盖；锁文件超 60s 视为
+    持有者崩溃可抢占；拿不到锁就跳过本次写入（不阻塞上传）。写盘用 `.tmp` + `os.replace`
+    原子替换，避免半截 JSON
+  - 补投脚本 `python scripts/retry_media_tracker_failures.py [--dry-run]`
+    （不受 `upload_enabled` 开关限制，复用同一个 `upload()`；Dockerfile 已 `COPY scripts/`，
+    容器内可直接跑）
+  - 单测 `tests/unit/test_upload/test_media_tracker_uploader.py` 覆盖开关隔离/重试分类/
+    去重/上限/路径锚定/锁
 - **回收站清理配置** (`[recycle_clean]`，默认 `enabled = False`):
   - `providers` — 逗号分隔（当前仅 `p123`）、`daily_at` — `HH:MM`，可配多个如 `04:00,16:00`
   - `catch_up_on_start` — 启动时补跑错过的时间点、`run_on_start` — 启动后立即跑一次（调试）

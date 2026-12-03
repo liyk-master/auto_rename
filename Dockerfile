@@ -44,6 +44,8 @@ COPY --from=builder /usr/local/bin /usr/local/bin
 COPY src/ ./src/
 COPY run_organizer.py .
 COPY config_template.ini ./config.ini
+# 运维脚本（补投 Media Tracker 失败条目等），容器内可直接 python scripts/xxx.py
+COPY scripts/ ./scripts/
 
 # 创建必要的目录
 RUN mkdir -p /app/data /app/logs /app/strm && \
