@@ -224,6 +224,114 @@ class TestVideoRenamer:
         qt2 = renamer._extract_keywords("Show.S01E01.2160p.WEB-DL.60fps.HEVC.10bit.mkv")
         assert qt2 == "2160p.WEB-DL.60fps.HEVC.10bit"
 
+    def test_extract_keywords_dovi(self, renamer):
+        """回归：DoVi / DV（Dolby Vision 缩写）质量标签必须保留。
+
+        线上案例：`夜行杀机.2026.S01E01.第1集.2160p.Apple TV+.WEB-DL.DoVi.
+        H.265.DDP 5.1 Atmos.mkv` → 命名结果丢了 DoVi（旧 pattern 只认
+        完整的 `Dolby Vision`，`DoVi` 是发布组最常用的缩写）。
+        """
+        md = renamer._extract_with_regex(
+            "夜行杀机.2026.S01E01.第1集.2160p.Apple TV+.WEB-DL.DoVi."
+            "H.265.DDP 5.1 Atmos.mkv"
+        )
+        assert md["quality_tags"] == "2160p.Apple.WEB-DL.DoVi.H.265.DDP.Atmos"
+        # 缩写 DV 同样保留（Matrix 蓝光 REMUX 常见写法）
+        assert (
+            renamer._extract_keywords(
+                "The.Matrix.Resurrections.2021.2160p.REMUX.DV.HEVC.mkv"
+            )
+            == "2160p.REMUX.DV.HEVC"
+        )
+        # DVDRip 是来源而非 DV 标签，不得被拆出 "DV"
+        assert (
+            renamer._extract_keywords("Movie.2020.2160p.WEB-DL.DVDRip.mkv")
+            == "2160p.WEB-DL"
+        )
+        # 最终文件名保留标签
+        md.update(
+            {
+                "title": "夜曲",
+                "show_name": "夜曲",
+                "media_type": "tv",
+                "tmdb_id": "292741",
+                "year": "2026",
+                "season": 1,
+                "episode": 1,
+            }
+        )
+        path = renamer.generate_new_path(
+            md,
+            original_path="夜行杀机.2026.S01E01.第1集.2160p.Apple TV+.WEB-DL.DoVi."
+            "H.265.DDP 5.1 Atmos.mkv",
+        )
+        assert path.name.endswith("2160p.Apple.WEB-DL.DoVi.H.265.DDP.Atmos.mkv")
+
+    def test_colon_subtitle_not_stripped(self, renamer):
+        """回归：`第六感： B side` 的副标题不得被剥成 `第六感`。
+
+        线上案例：``影视库/综艺/D/第六感： B side (2026)/Season 1/
+        第六感： B side - S01E01 - 第 1 集.mp4`` 被识别成 2020 年的综艺
+        《第六感》(tmdb 108877)。三道清理依次把副标题吐掉了：
+
+        1. ``_extract_with_regex`` 尾部英文词一刀切正则
+           ``[A-Za-z]{2,10}$`` → ``第六感: B``（两处重复实现）；
+        2. 空格分词 "只留中文 + 大写系列标识" → 丢掉 ``Side``；
+        3. ``_strip_trailing_transliteration`` 当音译副标题 → ``第六感``。
+
+        中文主名以分隔符（冒号/横杠）结尾时后半段是**有意副标题**，必须保留。
+        """
+        from video_organizer.core.renamer.renamer import (
+            _strip_trailing_transliteration,
+        )
+
+        # 分隔符结尾 → 保留后半段
+        assert _strip_trailing_transliteration("第六感: B Side") == "第六感: B Side"
+        assert _strip_trailing_transliteration("剧名 - Sub Title") == "剧名 - Sub Title"
+        # 无分隔符的音译副标题仍照旧剥离（不回归）
+        assert _strip_trailing_transliteration("砍人快乐 Freaky") == "砍人快乐"
+        assert (
+            _strip_trailing_transliteration("星际旅行9:起义 Star Trek Insurrection")
+            == "星际旅行9:起义"
+        )
+
+        md = renamer._extract_with_regex("第六感： B side - S01E01 - 第 1 集.mp4")
+        assert "Side" in md["show_name"]
+        assert int(md["episode"]) == 1
+        # 目录名（父目录补全）里的副标题同样不被剥
+        parent_md = renamer._extract_with_regex("第六感： B side (2026)")
+        assert parent_md["show_name"] == "第六感: B side"
+
+    def test_template_empty_placeholder_no_dangling_space(self, renamer):
+        """回归：模板占位符为空时不得留 ``S01E01 .mp4`` 这种多余空格。
+
+        线上配置 ``{show_name} ({year}) {season_episode} {quality_tags}``
+        在 quality_tags 为空时生成 ``第六感 (2020) S01E01 .mp4``。
+        """
+        renamer.set_naming_rules(
+            {
+                "tv_show": "{show_name} ({year})"
+                " {tmdbid=tmdbid}/Season {season:02d}/"
+                "{show_name} ({year}) {season_episode} {quality_tags}",
+                "movie": "{movie_name}",
+                "anime": "{anime_name}",
+                "simple": "{title}",
+            }
+        )
+        md = {
+            "media_type": "tv",
+            "show_name": "第六感",
+            "title": "第六感",
+            "year": "2026",
+            "season": 1,
+            "episode": 1,
+            "tmdb_id": "334553",
+            "quality_tags": "",
+        }
+        path = renamer.generate_new_path(md, original_path="x.mkv")
+        assert path.name == "第六感 (2026) S01E01.mkv"
+        assert "Season 01" in path.parts
+
     def test_clean_filename_for_search_no_glue(self, renamer):
         """清理搜索词不粘连、不误删剧名（Web.of.Lies 的 Web 是剧名）。"""
         clean = renamer._clean_filename_for_search(

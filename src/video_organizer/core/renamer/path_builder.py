@@ -42,6 +42,28 @@ def handle_file_conflict(file_path: Path) -> Path:
     return file_path
 
 
+def _strip_path_segment_spaces(path_str: str) -> str:
+    """逐段去掉路径首尾空白（保留分隔符与段内空格）。
+
+    命名模板里的占位符为空时会留下多余空格，如
+    ``{show_name} {season_episode} {quality_tags}`` 的 quality_tags 为空时
+    生成 ``第六感 S01E01 .mp4``（空格跑到扩展名前）。
+    """
+    if not path_str:
+        return path_str
+    parts = re.split(r"([/\\])", path_str)
+    out = []
+    for part in parts:
+        if part in ("/", "\\"):
+            out.append(part)
+            continue
+        part = part.strip()
+        # 模板已含 fileExt 时也会留空格（"剧名 S01E01 .mkv"）→ 收掉扩展名前空白
+        part = re.sub(r"[ \t]+(?=\.[A-Za-z0-9]{1,8}$)", "", part)
+        out.append(part)
+    return "".join(out)
+
+
 def safe_int(val, default=1):
     if not val:
         return default
@@ -259,6 +281,9 @@ def generate_new_path(
             if tmdb_id:
                 tmdbid_str = f"{{tmdbid={tmdb_id}}}"
                 path_str = path_str.replace(tmdbid_placeholder, tmdbid_str)
+
+        # 占位符为空时模板会留尾部空格（``{show_name} {quality_tags}``）
+        path_str = _strip_path_segment_spaces(path_str)
 
         if file_ext and not path_str.lower().endswith(file_ext.lower()):
             path_str = path_str + file_ext

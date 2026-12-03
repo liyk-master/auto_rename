@@ -99,6 +99,53 @@ def _extract_title_via_year_boundary(filename: str) -> str:
     return ""
 
 
+# 副标题分隔符：中文主名以这些字符结尾时，后面的外文/中文段是**有意副标题**
+# （"第六感: B side" / "剧名 - 副标题"），不能当音译剥掉。
+_SUBTITLE_SEPARATORS = (
+    ":",
+    "：",
+    "-",
+    "–",
+    "—",
+    "·",
+    "|",
+    "/",
+    "\\",
+    "、",
+)
+
+
+def _cn_part_ends_with_separator(parts) -> bool:
+    """最后一个含中文的片段是否以分隔符结尾（后面是副标题）。"""
+    for part in reversed(list(parts)):
+        if re.search(r"[\u4e00-\u9fff]", part):
+            return part.rstrip().endswith(_SUBTITLE_SEPARATORS)
+    return False
+
+
+def _strip_path_segment_spaces(path_str: str) -> str:
+    """逐段去掉路径首尾空白（保留分隔符与段内空格）。
+
+    命名模板里的占位符为空时会留下多余空格，如
+    ``{show_name} {season_episode} {quality_tags}`` 的 quality_tags 为空时
+    生成 ``第六感 S01E01 .mp4``（空格跑到扩展名前）；目录段同理
+    （``Season 01 /``）。只去首尾空白，不动段内空格。
+    """
+    if not path_str:
+        return path_str
+    parts = re.split(r"([/\\])", path_str)
+    out = []
+    for part in parts:
+        if part in ("/", "\\"):
+            out.append(part)
+            continue
+        part = part.strip()
+        # 模板已含 fileExt 时也会留空格（"剧名 S01E01 .mkv"）→ 收掉扩展名前空白
+        part = re.sub(r"[ \t]+(?=\.[A-Za-z0-9]{1,8}$)", "", part)
+        out.append(part)
+    return "".join(out)
+
+
 def _strip_trailing_transliteration(name: str) -> str:
     """中文标题 + 空格 + 外文音译副标题 → 仅保留中文主名。
 
@@ -109,12 +156,20 @@ def _strip_trailing_transliteration(name: str) -> str:
     "三体 黑暗森林"（中文开头）、"SPEC 特别篇：翔"（英文开头）、
     "头文字D"（无空格段）、演唱会（TMDB 收录整名）均不剥离；
     音译里混入的日文汉字（行方不明）也不会误判为中文标题。
+    ⚙ 中文名以分隔符结尾（"; 副标题" / "- 副标题"）时后半段是有意副标，保留。
     返回原串表示无需剥离。
     """
     if not name or re.search(r"演唱会|音乐会|音樂會", name):
         return name
     fm = re.match(r"^([^\s]*[\u4e00-\u9fff][^\s]*?)\s+(\S.*)$", name)
     if not fm or len(fm.group(1)) < 2:
+        return name
+    # ⚙ 中文名以分隔符（冒号/横杠/间隔号）结尾时，后半段是**有意的副标题/副标**，
+    # 而不是同一标题的外文音译——不能剥。
+    # 线上案例：``第六感： B side`` 的 ``B side`` 是区分剧集的关键（TMDB 334553），
+    # 剥成 ``第六感`` 后会命中同名的 2020 年综艺（108877），且年份 2026 报
+    # 回入口年份也被首播年 2020 覆盖。
+    if fm.group(1).rstrip().endswith(_SUBTITLE_SEPARATORS):
         return name
     if re.match(
         r"[A-Za-z\u0B00-\u0BFF\u3040-\u30FF\uAC00-\uD7AF\u0400-\u04FF]",
@@ -1711,7 +1766,7 @@ class VideoRenamer:
             r"(?:[^a-zA-Z0-9]|^)(2160p|4K|UHD|FHD|1080p|720p|480p|360p|240p|Ma10p|Ma10p_1080p)(?:[^a-zA-Z0-9]|$)",
             r"(?:[^a-zA-Z0-9]|^)(10bit|8bit|12bit)(?:[^a-zA-Z0-9]|$)",  # 色深
             r"(?:[^a-zA-Z0-9]|^)(\d+(?:\.\d+)?fps)(?:[^a-zA-Z0-9]|$)",  # 帧率 25fps/60fps/23.976fps
-            r"(?:[^a-zA-Z0-9]|^)(Dolby\s*Vision|HDR10|HDR|SDR)(?:[^a-zA-Z0-9]|$)",
+            r"(?:[^a-zA-Z0-9]|^)(Dolby\s*Vision|DoVi|DV|HDR10\+|HDR10|HDR|SDR)(?:[^a-zA-Z0-9]|$)",
             # 流媒体平台（完整名称和缩写）
             r"(?:[^a-zA-Z0-9]|^)(Netflix|NF|Disney\+|Disney|HBO|HBO\s*Max|Amazon|AMZN|Prime|Apple\+|Apple|iTunes)(?:[^a-zA-Z0-9]|$)",
             r"(?:[^a-zA-Z0-9]|^)(BDRip|BluRay|DVDRip|WEB-DL|WEB_DL|WEBRip|WEB|HDTV|BD|DVD)(?:[^a-zA-Z0-9]|$)",
@@ -2265,16 +2320,27 @@ class VideoRenamer:
                             value = value.strip()
                             # 合并多余空格
                             value = re.sub(r"\s+", " ", value)
-                            # 剥离残留技术词/发布组：
+                            # 剥离残留技术词/版本词：
                             # "在这世界(更多一些)的角落 Extended 10bit QuickIO"
                             # 的 Extended(版本)/10bit(位深)/QuickIO(发布组) 是
                             # quality 已提取但 pattern 捕获时仍残留在标题里的词。
-                            # 中文剧名尾部连续剥离（Extended 10bit QuickIO → 空），
-                            # 英文剧名尾词（如 "Cats & Dogs"）可能是真实标题，不动
+                            # ⚙ 只剥**确定的**版本/技术词，绝不「尾部任意英文
+                            # 单词一刀切」：旧实现 `[A-Za-z]{2,10}$` 会把真实
+                            # 副标题剥掉——线上案例
+                            # ``第六感： B side - S01E01 - 第 1 集.mp4`` 的
+                            # ``Side`` 被剥成 ``第六感: B``，随后又有中文主名化
+                            # 把 `` B`` 剥成 ``第六感``，TMDB 便命中 2020 年的
+                            # 《第六感》(108877) 而不是 《第六感: B side》(334553)。
+                            # 已知发布组残渣（QuickIO/Dancho 等）由 _TECH_RESIDUE_RE
+                            # 在 show_name 统一清洗阶段处理，无需在此一刀切。
                             if re.search(r"[\u4e00-\u9fff]", value):
                                 while True:
                                     _nv = re.sub(
-                                        r"\s+(?:extended|10bit|8bit|[A-Za-z]{2,10})$",
+                                        r"\s+(?:extended|uncut|uncensored|unrated|"
+                                        r"remastered|remaster|proper|repack|"
+                                        r"internal|limited|theatrical|imax|"
+                                        r"complete|director'?s\s*cut|"
+                                        r"10bit|8bit|12bit|hdr|sdr)$",
                                         "",
                                         value,
                                         flags=re.IGNORECASE,
@@ -3238,6 +3304,13 @@ class VideoRenamer:
                 if has_chinese_after:
                     # 如果后面还有中文，保留整个名称（如"人中之龍 Powered by 日本統一"）
                     pass
+                elif _cn_part_ends_with_separator(parts):
+                    # ⚙ 中文部分以分隔符结尾（"第六感: B side"）：后半段是有意
+                    # 副标题，不是音译重复——整体保留。旧逻辑只留「中文 + 末尾
+                    # 大写系列标识」，把 "B side" 的 "side" 丢掉（只剩
+                    # "第六感: B"），后续又丢掉 " B" → "第六感"，TMDB 便
+                    # 命中同名 2020 年综艺而不是《第六感: B side》(334553)
+                    pass
                 else:
                     # 否则只保留中文部分和可能的大写系列标识
                     relevant_parts = []
@@ -3358,11 +3431,16 @@ class VideoRenamer:
                 show_name = re.sub(quality_pattern, "", show_name, flags=re.IGNORECASE)
                 # 残余技术词/发布组（file_stem 兜底时 quality_pattern 未尽词，
                 # 如 "...角落 Extended 10bit QuickIO" 的残留）连续剥离：
-                # 中文剧名尾部英文词（Extended 10bit QuickIO）是技术/发布信息，
-                # 中文剧名本身不会以空格+英文收尾
+                # ⚙ 只剥**确定的**版本/技术词，不做「尾部任意英文单词一刀切」
+                # （旧 `[A-Za-z]{2,10}$` 会把真实副标题剥掉：
+                # ``第六感： B side (2026)/...`` 的 ``side`` → ``第六感: B``）。
+                # 已知发布组残渣（QuickIO/Dancho 等）由 _TECH_RESIDUE_RE 清洗。
                 while True:
                     _nv = re.sub(
-                        r"\s+(?:extended|10bit|8bit|[A-Za-z]{2,10})$",
+                        r"\s+(?:extended|uncut|uncensored|unrated|"
+                        r"remastered|remaster|proper|repack|internal|limited|"
+                        r"theatrical|imax|complete|director'?s\s*cut|"
+                        r"10bit|8bit|12bit|hdr|sdr)$",
                         "",
                         show_name,
                         flags=re.IGNORECASE,
@@ -8111,6 +8189,10 @@ class VideoRenamer:
                 if tmdb_id:
                     tmdbid_str = f"{{tmdbid={tmdb_id}}}"
                     path_str = path_str.replace(tmdbid_placeholder, tmdbid_str)
+
+            # 占位符为空时模板会留尾部空格（``{show_name} {season_episode} {quality_tags}``
+            # 的 quality_tags 为空 → ``剧名 S01E01 .mp4``）：逐段去首尾空白
+            path_str = _strip_path_segment_spaces(path_str)
 
             # 强化后缀保护：如果生成的路径还没有后缀，强制追加
             if file_ext and not path_str.lower().endswith(file_ext.lower()):
