@@ -321,3 +321,208 @@ class TestEmyaHashNormalize:
             "md5:5f2dd1b3c01a98a99cd5bd1b7ff58dab",
             "sha1:5f2dd1b3c01a98a99cd5bd1b7ff58dab",
         }
+
+
+class TestMediaDedupeSelfHeal:
+    """content_hash 冲突自愈：区分「真重复」与「孤儿残留」
+
+    背景：video_media.content_hash 上是**全局唯一**索引，历史孤儿行（父级
+    video_list 已被裸删）会永久占用哈希，使同一个文件再也插不进来，而异常被
+    当成「媒体已存在」吞掉。这里锁两个目标：
+      1. 快路径（无冲突）零额外查询 —— 保住「INSERT 优先」的性能设计；
+      2. 只有「冲突行父级已消失」才清理重试，真重复一律跳过，绝不无限重试。
+    """
+
+    @staticmethod
+    def _service():
+        from video_organizer.core.emya.service import EmyaService
+
+        return EmyaService.__new__(EmyaService)
+
+    @staticmethod
+    def _fake_media(list_id=1, season_id=2, episode_id=3):
+        from unittest.mock import MagicMock
+
+        m = MagicMock()
+        m.id = 999
+        m.video_list_id = list_id
+        m.video_season_id = season_id
+        m.video_episode_id = episode_id
+        m.content_hash = "sha256:" + "a" * 64
+        return m
+
+    def test_happy_path_makes_no_extra_queries(self):
+        """哈希不重复：只调用一次 create_media，不查冲突、不清理"""
+        service = self._service()
+        sentinel = self._fake_media()
+
+        with patch.object(service, "create_media", return_value=sentinel) as create_media, \
+             patch.object(service, "_find_media_by_content_hash") as find_conflict, \
+             patch.object(service, "purge_orphan_media") as purge:
+            result = service.create_media_healing(
+                session=MagicMock(), content_hash="sha256:" + "a" * 64, path_url="x"
+            )
+
+        assert result is sentinel
+        assert create_media.call_count == 1
+        find_conflict.assert_not_called()
+        purge.assert_not_called()
+
+    def test_healthy_conflict_is_skipped_without_insert(self):
+        """批量预分类已知是健康重复：连失败的 INSERT 都省掉，直接跳过"""
+        service = self._service()
+        conflict = self._fake_media()
+
+        with patch.object(service, "create_media") as create_media, \
+             patch.object(service, "_media_missing_parents", return_value=[]), \
+             patch.object(service, "purge_orphan_media") as purge:
+            result = service.create_media_healing(
+                session=MagicMock(),
+                content_hash="sha256:" + "a" * 64,
+                known_conflict=conflict,
+                path_url="x",
+            )
+
+        assert result is None
+        create_media.assert_not_called()
+        purge.assert_not_called()
+
+    def test_known_orphan_conflict_purges_then_inserts(self):
+        """批量预分类命中孤儿残留：先清残留，再正常插入"""
+        service = self._service()
+        conflict = self._fake_media()
+        new_row = self._fake_media()
+
+        with patch.object(service, "create_media", return_value=new_row) as create_media, \
+             patch.object(service, "_media_missing_parents", return_value=["video_list"]), \
+             patch.object(service, "purge_orphan_media", return_value=True) as purge:
+            result = service.create_media_healing(
+                session=MagicMock(),
+                content_hash="sha256:" + "a" * 64,
+                known_conflict=conflict,
+                path_url="x",
+            )
+
+        assert result is new_row
+        assert purge.call_count == 1
+        assert purge.call_args[0][1] is conflict
+        assert create_media.call_count == 1
+
+    def test_conflict_orphan_heals_and_retries(self):
+        """未预分类、撞键后发现是孤儿：清理后重试一次并成功"""
+        from sqlalchemy.exc import IntegrityError
+
+        service = self._service()
+        conflict = self._fake_media()
+        new_row = self._fake_media()
+
+        with patch.object(
+            service, "create_media", side_effect=[IntegrityError("i", {}, Exception("dup")), new_row]
+        ) as create_media, \
+             patch.object(service, "_find_media_by_content_hash", return_value=conflict), \
+             patch.object(service, "_media_missing_parents", return_value=["video_list"]), \
+             patch.object(service, "purge_orphan_media", return_value=True) as purge:
+            result = service.create_media_healing(
+                session=MagicMock(), content_hash="sha256:" + "a" * 64, path_url="x"
+            )
+
+        assert result is new_row
+        assert create_media.call_count == 2
+        assert purge.call_count == 1
+
+    def test_conflict_healthy_skips_after_one_attempt(self):
+        """撞键后父级健康：视为真重复，跳过，不清理不重试"""
+        from sqlalchemy.exc import IntegrityError
+
+        service = self._service()
+        conflict = self._fake_media()
+
+        with patch.object(
+            service, "create_media", side_effect=IntegrityError("i", {}, Exception("dup"))
+        ) as create_media, \
+             patch.object(service, "_find_media_by_content_hash", return_value=conflict), \
+             patch.object(service, "_media_missing_parents", return_value=[]), \
+             patch.object(service, "purge_orphan_media") as purge:
+            result = service.create_media_healing(
+                session=MagicMock(), content_hash="sha256:" + "a" * 64, path_url="x"
+            )
+
+        assert result is None
+        assert create_media.call_count == 1
+        purge.assert_not_called()
+
+    def test_retry_still_conflicting_gives_up(self):
+        """清理后重试仍撞键（并发竞争）：返回 None，不无限重试"""
+        from sqlalchemy.exc import IntegrityError
+
+        service = self._service()
+        conflict = self._fake_media()
+        dup = IntegrityError("i", {}, Exception("dup"))
+
+        with patch.object(service, "create_media", side_effect=[dup, dup]) as create_media, \
+             patch.object(service, "_find_media_by_content_hash", return_value=conflict), \
+             patch.object(service, "_media_missing_parents", return_value=["video_list"]), \
+             patch.object(service, "purge_orphan_media", return_value=True):
+            result = service.create_media_healing(
+                session=MagicMock(), content_hash="sha256:" + "a" * 64, path_url="x"
+            )
+
+        assert result is None
+        assert create_media.call_count == 2
+
+    def test_non_hash_integrity_error_propagates(self):
+        """没有 content_hash 的 IntegrityError（其他唯一约束）必须原样抛出"""
+        from sqlalchemy.exc import IntegrityError
+
+        service = self._service()
+        dup = IntegrityError("i", {}, Exception("dup"))
+
+        with patch.object(service, "create_media", side_effect=dup):
+            with pytest.raises(IntegrityError):
+                service.create_media_healing(session=MagicMock(), path_url="x")
+
+    def test_missing_parents_single_query(self):
+        """父级存在性检查只发 1 条 SQL；全健康返回空列表"""
+        service = self._service()
+        session = MagicMock()
+        session.execute.return_value.first.return_value = (1, 1, 1)
+
+        assert service._media_missing_parents(session, self._fake_media()) == []
+        assert session.execute.call_count == 1
+
+    def test_missing_parents_reports_gone(self):
+        """父级列表已消失时能报出来"""
+        service = self._service()
+        session = MagicMock()
+        session.execute.return_value.first.return_value = (0, 1, 1)
+
+        assert service._media_missing_parents(session, self._fake_media()) == ["video_list"]
+
+    def test_missing_parents_ignores_null_columns(self):
+        """电影类媒体没有 season/episode 时，不应被误判为孤儿"""
+        service = self._service()
+        session = MagicMock()
+        session.execute.return_value.first.return_value = (1, 0, 0)
+
+        media = self._fake_media(season_id=None, episode_id=None)
+        assert service._media_missing_parents(session, media) == []
+
+    def test_classify_content_hashes_batches(self):
+        """批量预分类：一次查询映射 原始 hash → 已存在行，正常化键也能命中"""
+        service = self._service()
+        raw = "b" * 64
+        existing = self._fake_media()
+        existing.content_hash = f"sha256:{raw}"
+
+        session = MagicMock()
+        query = MagicMock()
+        session.query.return_value = query
+        query.filter.return_value = query
+        query.all.return_value = [existing]
+
+        result = service.classify_content_hashes(session, [raw, "c" * 64, None])
+
+        assert result[raw] is existing
+        assert result["c" * 64] is None
+        assert None not in result
+        assert session.query.call_count == 1
