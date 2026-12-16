@@ -526,3 +526,260 @@ class TestMediaDedupeSelfHeal:
         assert result["c" * 64] is None
         assert None not in result
         assert session.query.call_count == 1
+
+
+class TestEmyaPeoples:
+    """演职人员写入：role/type/original_name 与合并语义
+
+    背景（现网核实）：
+      * video_list.peoples 44,981 行全被写成 JSON **STRING**（`json.dumps` 赋给 JSON 列），
+        emya 的 `JSON_CONTAINS(peoples, '{"id":..}')` 匹配不到 → 按人物筛选失效；
+      * video_people.type 全表为空，emby 端 `formatPeople` 读这一列；
+      * `original_name` 不写，emby 端也读它；
+      * `if not video_list.peoples` 才写 → 已有条目永不刷新；
+      * upsert 撞唯一键 `session.rollback()` 会把同事务里的 video_list/海报一起回滚。
+    """
+
+    @staticmethod
+    def _service():
+        from video_organizer.core.emya.service import EmyaService
+
+        return EmyaService.__new__(EmyaService)
+
+    # ---------- upsert_people ----------
+
+    def test_upsert_people_writes_type_and_original_name(self):
+        from video_organizer.core.emya.models import VideoPeople  # noqa: F401
+
+        svc = self._service()
+        session = MagicMock()
+        session.query.return_value.filter.return_value.first.return_value = None
+
+        svc.upsert_people(
+            session,
+            tmdb_id="12345",
+            name="张三",
+            original_name="Zhang San",
+            people_type="Actor",
+        )
+
+        # 真实 session 才会在 flush 时回填 id，这里检查落库对象本身
+        added = session.add.call_args[0][0]
+        assert isinstance(added, VideoPeople)
+        assert added.tmdb_id == 12345
+        assert added.type == "Actor"
+        assert added.original_name == "Zhang San"
+        assert added.name_en == "Zhang San"
+
+    def test_upsert_people_skips_invalid_tmdb_id(self):
+        svc = self._service()
+        session = MagicMock()
+
+        assert svc.upsert_people(session, tmdb_id="", name="x") is None
+        assert svc.upsert_people(session, tmdb_id=None, name="x") is None
+        session.query.assert_not_called()
+
+    def test_upsert_people_fills_missing_type_on_existing(self):
+        svc = self._service()
+        existing = MagicMock()
+        existing.id = 7
+        existing.type = ""
+        existing.original_name = None
+        session = MagicMock()
+        session.query.return_value.filter.return_value.first.return_value = existing
+
+        assert svc.upsert_people(session, "99", "n", original_name="N", people_type="Director") == 7
+        assert existing.type == "Director"
+        assert existing.original_name == "N"
+        session.flush.assert_called()
+
+    def test_upsert_people_does_not_overwrite_existing_type(self):
+        svc = self._service()
+        existing = MagicMock()
+        existing.id = 8
+        existing.type = "Actor"
+        session = MagicMock()
+        session.query.return_value.filter.return_value.first.return_value = existing
+
+        svc.upsert_people(session, "99", "n", people_type="Director")
+        assert existing.type == "Actor"
+
+    def test_upsert_people_uses_savepoint_not_full_rollback(self):
+        """撞唯一键时只回滚 savepoint，不能把外层事务一起回滚"""
+        from sqlalchemy.exc import IntegrityError
+
+        svc = self._service()
+        session = MagicMock()
+        existing = MagicMock()
+        existing.id = 5
+        # 第一次查询（预先查重）没有；INSERT 撞键后第二次查询能查到
+        session.query.return_value.filter.return_value.first.side_effect = [None, existing]
+        session.flush.side_effect = IntegrityError("i", {}, Exception("dup"))
+
+        assert svc.upsert_people(session, "77", "n", people_type="Actor") == 5
+        session.begin_nested.assert_called_once()
+        session.rollback.assert_not_called()
+
+    # ---------- _peoples_from_credits ----------
+
+    def test_peoples_from_credits_builds_role_and_type(self):
+        svc = self._service()
+        session = MagicMock()
+
+        with patch.object(svc, "upsert_people", side_effect=[101, 102, 103]) as upsert:
+            entries = svc._peoples_from_credits(
+                session,
+                cast=[
+                    {"id": 1, "name": "A", "character": "Alice"},
+                    {"id": 2, "name": "B", "character": "Bob"},
+                ],
+                crew=[
+                    {"id": 3, "name": "C", "job": "Director"},
+                    {"id": 4, "name": "D", "job": "Catering"},   # 职务不在白名单
+                ],
+            )
+
+        assert entries == [
+            {"id": 101, "role": "Alice", "type": "Actor"},
+            {"id": 102, "role": "Bob", "type": "Actor"},
+            {"id": 103, "role": "", "type": "Director"},
+        ]
+        assert upsert.call_count == 3
+        assert upsert.call_args_list[0].kwargs["people_type"] == "Actor"
+        assert upsert.call_args_list[2].kwargs["people_type"] == "Director"
+
+    def test_peoples_from_credits_caps_cast(self):
+        svc = self._service()
+        session = MagicMock()
+        cast = [{"id": i, "name": f"n{i}", "character": c} for i, c in enumerate("abcdefghijklmnopqrst")]
+        with patch.object(svc, "upsert_people", side_effect=range(1, 100)):
+            entries = svc._peoples_from_credits(session, cast=cast, crew=[], max_cast=15)
+        assert len(entries) == 15
+
+    def test_peoples_from_credits_ignores_items_without_tmdb_id(self):
+        """renamer 历史缓存里可能没有 id，不能写坏数据"""
+        svc = self._service()
+        session = MagicMock()
+        with patch.object(svc, "upsert_people", return_value=None) as upsert:
+            entries = svc._peoples_from_credits(
+                session, cast=[{"name": "no-id"}], crew=[{"name": "n", "job": "Director"}]
+            )
+        assert entries == []
+        assert upsert.call_count == 1  # 无 id 的 crew 直接跳过，不进 upsert
+
+    # ---------- _merge_peoples ----------
+
+    def test_merge_peoples_writes_real_list_not_string(self):
+        """新写入必须是 JSON 数组，不能再存成 string"""
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = None
+
+        changed = svc._merge_peoples(
+            session, video_list, [{"id": 1, "role": "Alice", "type": "Actor"}]
+        )
+
+        assert changed is True
+        assert isinstance(video_list.peoples, list)
+        assert video_list.peoples[0]["role"] == "Alice"
+        session.flush.assert_called()
+
+    def test_merge_peoples_parses_legacy_string(self):
+        """历史 string 格式要能读出来并升级成数组"""
+        import json
+
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = json.dumps([{"id": 1, "role": "Old", "type": "Actor"}])
+
+        svc._merge_peoples(
+            session, video_list, [{"id": 2, "role": "New", "type": "Actor"}]
+        )
+
+        assert isinstance(video_list.peoples, list)
+        assert {p["id"] for p in video_list.peoples} == {1, 2}
+        assert video_list.peoples[0]["role"] == "Old"
+
+    def test_merge_peoples_updates_role_and_type(self):
+        """改季集/重识别后角色名变化要刷新（旧实现 if not peoples 永不更新）"""
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = [{"id": 1, "role": "", "type": "Actor"}]
+
+        changed = svc._merge_peoples(
+            session, video_list, [{"id": 1, "role": "Alice", "type": "Actor"}]
+        )
+
+        assert changed is True
+        assert video_list.peoples == [{"id": 1, "role": "Alice", "type": "Actor"}]
+
+    def test_merge_peoples_no_change_does_not_flush(self):
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = [{"id": 1, "role": "Alice", "type": "Actor"}]
+
+        changed = svc._merge_peoples(
+            session, video_list, [{"id": 1, "role": "Alice", "type": "Actor"}]
+        )
+
+        assert changed is False
+        session.flush.assert_not_called()
+
+    def test_merge_peoples_ignores_garbage(self):
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = "not-json"
+
+        assert svc._merge_peoples(session, video_list, []) is False
+        assert svc._merge_peoples(session, video_list, [{"id": 2}]) is True
+        assert video_list.peoples == [{"id": 2}]
+
+    # ---------- _apply_peoples_from_tmdb_data ----------
+
+    def test_apply_peoples_handles_cast_crew_keys(self):
+        """import_from_metadata 只传 cast/crew（不是 peoples）也要能写入"""
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = None
+
+        with patch.object(svc, "_peoples_from_credits", return_value=[{"id": 9, "role": "X", "type": "Actor"}]):
+            svc._apply_peoples_from_tmdb_data(
+                session,
+                video_list,
+                {"cast": [{"id": 1, "name": "A", "character": "X"}], "crew": []},
+            )
+
+        assert video_list.peoples == [{"id": 9, "role": "X", "type": "Actor"}]
+
+    def test_apply_peoples_merges_existing_people_list(self):
+        svc = self._service()
+        session = MagicMock()
+        video_list = MagicMock()
+        video_list.peoples = [{"id": 1, "role": "Old", "type": "Actor"}]
+
+        with patch.object(svc, "_peoples_from_credits", return_value=[]):
+            svc._apply_peoples_from_tmdb_data(
+                session, video_list, {"peoples": [{"id": 1, "role": "New", "type": "Actor"}]}
+            )
+
+        assert video_list.peoples == [{"id": 1, "role": "New", "type": "Actor"}]
+
+
+class TestRenamerCastIds:
+    """renamer 产出的 cast/crew 必须带 TMDB 人物 id，否则 emya 无法 upsert"""
+
+    def test_cast_entries_include_tmdb_id(self):
+        import inspect
+        from video_organizer.core.renamer import renamer as mod
+
+        src = inspect.getsource(mod)
+        # 4 处 cast/crew 构建都必须带 id
+        assert src.count('"id": actor.get("id")') >= 4
+        assert src.count('"id": crew.get("id")') >= 2
+        assert src.count('"id": memb.get("id")') >= 1

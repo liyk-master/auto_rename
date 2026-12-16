@@ -48,7 +48,17 @@
     误当集号会连带判成 tv 而使后续搜索全部落空；中文副标题点分如
     `狂飙/01.开端.2023.1080p.mp4` 仍提取 episode=1）；
     分层设计见 `core/filename_parser/README.md`
-  - `emya/` — emya 媒体库入库（`api.py` / `models.py` / `service.py`）
+  - `emya/` — emya 媒体库入库（`api.py` / `models.py` / `service.py`）；
+    ⚙ 演职人员写入（`peoples`）：`video_list.peoples` 是 MySQL JSON 列，emya 约定存**数组**
+    `[{id, role, type}]`（role 即 TMDB `character`，type 为 Actor/职务）。旧代码用
+    `json.dumps()` 赋给 JSON 列 → 落库存成 JSON **STRING**（现网 44,981 行全如此），
+    emya 按人物筛选的 `JSON_CONTAINS(peoples, '{"id":..}')` 匹配不到。现在直接赋 list，
+    并通过 `_merge_peoples()` 合并（不再 `if not peoples` 永不刷新）；`video_people.type`
+    与 `original_name` 同步写入（emby `formatPeople` 读这两列）。历史 STRING 行用
+    `scripts/normalize_emya_peoples.py`（默认 dry-run）批量升级；`upsert_people` 撞键改用
+    savepoint，不再 `session.rollback()` 回滚外层事务；renamer 的 cast/crew 必须带 TMDB 人物 `id`
+    （否则元数据入库链路无法 upsert），`import_from_metadata` 把 `cast/crew` 一并传给 emya
+    （旧代码只取不存在的 `metadata["peoples"]`，该链路演职人员全丢）
   - `config_loader.py` — 配置加载/保存/验证（支持 frozen 打包环境路径）
   - `tmdb_client.py` — TMDB API 客户端
   - `manual_rule_engine.py` — 手动规则 DSL 引擎

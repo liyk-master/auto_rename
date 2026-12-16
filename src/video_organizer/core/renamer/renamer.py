@@ -5451,6 +5451,7 @@ class VideoRenamer:
                             if credits:
                                 metadata["cast"] = [
                                     {
+                                        "id": actor.get("id"),
                                         "name": actor["name"],
                                         "character": actor.get("character", ""),
                                         "profile_path": actor.get("profile_path", ""),
@@ -5458,7 +5459,7 @@ class VideoRenamer:
                                     for actor in credits.get("cast", [])[:10]
                                 ]
                                 metadata["crew"] = [
-                                    {"name": crew["name"], "job": crew.get("job", "")}
+                                    {"id": crew.get("id"), "name": crew["name"], "job": crew.get("job", "")}
                                     for crew in credits.get("crew", [])
                                     if crew.get("job")
                                     in ["Director", "Writer", "Creator"]
@@ -5572,6 +5573,7 @@ class VideoRenamer:
                             if credits:
                                 metadata["cast"] = [
                                     {
+                                        "id": actor.get("id"),
                                         "name": actor["name"],
                                         "character": actor.get("character", ""),
                                         "profile_path": actor.get("profile_path", ""),
@@ -5579,7 +5581,7 @@ class VideoRenamer:
                                     for actor in credits.get("cast", [])[:10]
                                 ]
                                 metadata["crew"] = [
-                                    {"name": crew["name"], "job": crew.get("job", "")}
+                                    {"id": crew.get("id"), "name": crew["name"], "job": crew.get("job", "")}
                                     for crew in credits.get("crew", [])
                                     if crew.get("job")
                                     in ["Director", "Writer", "Creator"]
@@ -7642,6 +7644,7 @@ class VideoRenamer:
                     # 只取前10位演员
                     metadata["cast"] = [
                         {
+                            "id": actor.get("id"),
                             "name": actor["name"],
                             "character": actor.get("character", ""),
                             "profile_path": actor.get("profile_path", ""),
@@ -7650,7 +7653,7 @@ class VideoRenamer:
                     ]
                     # 只取导演和编剧
                     metadata["crew"] = [
-                        {"name": crew["name"], "job": crew.get("job", "")}
+                        {"id": crew.get("id"), "name": crew["name"], "job": crew.get("job", "")}
                         for crew in credits.get("crew", [])
                         if crew.get("job") in ["Director", "Writer", "Creator"]
                     ][
@@ -7786,6 +7789,7 @@ class VideoRenamer:
                     cast_data = details["credits"]["cast"][:10]
                     metadata["cast"] = [
                         {
+                            "id": actor.get("id"),
                             "name": actor["name"],
                             "character": actor.get("character", ""),
                             "profile_path": actor.get("profile_path", ""),
@@ -7795,7 +7799,7 @@ class VideoRenamer:
                 if "credits" in details and details["credits"].get("crew"):
                     crew_data = details["credits"]["crew"]
                     metadata["crew"] = [
-                        {"name": memb["name"], "job": memb.get("job", "")}
+                        {"id": memb.get("id"), "name": memb["name"], "job": memb.get("job", "")}
                         for memb in crew_data
                         if memb.get("job") in ("Director", "Writer", "Creator")
                     ][:5]

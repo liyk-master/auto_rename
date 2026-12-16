@@ -6,6 +6,7 @@ emya 入库服务
 支持电视剧和电影的完整入库流程
 """
 
+import json
 import logging
 import re
 import uuid
@@ -1093,18 +1094,38 @@ class EmyaService:
         gender: Optional[int] = None,
         profile_path: Optional[str] = None,
         known_for_department: Optional[str] = None,
+        people_type: str = "",
     ) -> Optional[int]:
         """
         Upsert video_people 记录，并写入头像 image
 
+        Args:
+            people_type: 写入 video_people.type（Actor / Director / Writer …）。
+                emby 端 ``formatPeople`` 读的就是这一列，之前一直空着。
+
         Returns:
             people.id 或 None
         """
+        if tmdb_id is None or not str(tmdb_id).strip().isdigit():
+            logger.debug(f"跳过无有效 TMDB ID 的人物: {name!r}")
+            return None
+        tmdb_id_int = int(str(tmdb_id).strip())
+
         existing = session.query(VideoPeople).filter(
-            VideoPeople.tmdb_id == int(tmdb_id)
+            VideoPeople.tmdb_id == tmdb_id_int
         ).first()
 
         if existing:
+            # 补齐历史行缺失的 type / original_name（不改已有值）
+            filled = False
+            if people_type and not existing.type:
+                existing.type = people_type
+                filled = True
+            if original_name and not existing.original_name:
+                existing.original_name = original_name
+                filled = True
+            if filled:
+                session.flush()
             if profile_path:
                 existing_img = session.query(VideoImage).filter(
                     and_(
@@ -1123,25 +1144,32 @@ class EmyaService:
                     )
             return existing.id
 
+        # 用 savepoint 而不是 rollback：upsert 跑在调用方事务内，
+        # 直接 rollback 会把同事务里刚建的 video_list/海报一起回滚
+        savepoint = session.begin_nested()
         try:
             people = VideoPeople(
-                tmdb_id=int(tmdb_id),
+                tmdb_id=tmdb_id_int,
                 name=name,
                 name_en=original_name,
+                original_name=original_name,
                 gender=gender,
                 profile_path=profile_path,
                 known_for_department=known_for_department,
+                type=people_type or "",
             )
             session.add(people)
             session.flush()
         except IntegrityError:
-            session.rollback()
+            savepoint.rollback()
             existing = session.query(VideoPeople).filter(
-                VideoPeople.tmdb_id == int(tmdb_id)
+                VideoPeople.tmdb_id == tmdb_id_int
             ).first()
             if existing:
                 return existing.id
             raise
+        else:
+            savepoint.commit()
 
         if profile_path:
             self.create_image(
@@ -1154,6 +1182,172 @@ class EmyaService:
 
         logger.debug(f"创建 people: {name} (tmdb_id={tmdb_id}, id={people.id})")
         return people.id
+
+    # 允许写入 video_list.peoples 的剧组成员职务
+    _CREW_JOBS = ("Director", "Writer", "Producer", "Creator", "Screenplay")
+
+    def _peoples_from_credits(
+        self,
+        session: Session,
+        cast: List[Dict[str, Any]],
+        crew: List[Dict[str, Any]],
+        max_cast: int = 15,
+    ) -> List[Dict[str, Any]]:
+        """把 TMDB credits 的 cast/crew 转成 video_list.peoples 条目。
+
+        条目结构沿用 emya 约定：``{"id": <video_people.id>, "role": <角色名>, "type": <Actor/职务>}``。
+        角色名（`character`）只存在于这份 JSON 里，video_people 表没有 role 列。
+
+        兼容两种来源：
+        * TMDB credits（带 id/character/gender/profile_path）—— import_by_path 主链路；
+        * renamer ``metadata["cast"]/[\"crew\"]``（带 id/character，无 gender）—— 元数据入库链路。
+        """
+        entries: List[Dict[str, Any]] = []
+        for item in (cast or [])[:max_cast]:
+            if not isinstance(item, dict):
+                continue
+            pid = self.upsert_people(
+                session=session,
+                tmdb_id=str(item.get("id", "")),
+                name=item.get("name", ""),
+                original_name=item.get("original_name"),
+                gender=item.get("gender"),
+                profile_path=item.get("profile_path"),
+                known_for_department=item.get("known_for_department"),
+                people_type="Actor",
+            )
+            if pid:
+                entries.append(
+                    {"id": pid, "role": item.get("character", "") or "", "type": "Actor"}
+                )
+
+        seen_tmdb_ids: set = set()
+        for item in crew or []:
+            if not isinstance(item, dict):
+                continue
+            tid = str(item.get("id", "") or "")
+            job = item.get("job", "") or ""
+            if not tid or tid in seen_tmdb_ids:
+                continue
+            if job not in self._CREW_JOBS:
+                continue
+            seen_tmdb_ids.add(tid)
+            pid = self.upsert_people(
+                session=session,
+                tmdb_id=tid,
+                name=item.get("name", ""),
+                original_name=item.get("original_name"),
+                gender=item.get("gender"),
+                profile_path=item.get("profile_path"),
+                known_for_department=item.get("known_for_department"),
+                people_type=job,
+            )
+            if pid:
+                entries.append({"id": pid, "role": "", "type": job})
+        return entries
+
+    def _merge_peoples(
+        self,
+        session: Session,
+        video_list: VideoList,
+        entries: List[Dict[str, Any]],
+    ) -> bool:
+        """把新条目合并进 ``video_list.peoples``（按 video_people.id 去重）。
+
+        旧实现是 ``if not video_list.peoples`` 才写入 —— 已有条目永不刷新，
+        改季集/重识别后演员一直是第一次写入的旧值。现在改为合并：
+        已有条目补齐/更新 role、type，新人只追加。
+
+        存储格式修复：旧代码把 ``json.dumps(...)`` 赋给 JSON 列，导致库里存成
+        JSON **STRING**（现网 44,981 行全如此），emya 的 ``JSON_CONTAINS(peoples, '{"id":..}')``
+        根本匹配不到。现在直接赋 Python list，落库为真正的 JSON 数组；
+        读取时兼容历史 string 格式。
+
+        Returns:
+            是否发生了变更
+        """
+        if not entries:
+            return False
+
+        raw = video_list.peoples
+        items: List[Dict[str, Any]] = []
+        if isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    items = parsed
+            except Exception:
+                items = []
+        elif isinstance(raw, list):
+            items = list(raw)
+
+        by_id: Dict[str, Dict[str, Any]] = {}
+        order: List[str] = []
+        for item in items:
+            if not isinstance(item, dict) or item.get("id") is None:
+                continue
+            key = str(item["id"])
+            if key not in by_id:
+                order.append(key)
+            by_id[key] = item
+
+        changed = False
+        for entry in entries:
+            if not isinstance(entry, dict) or entry.get("id") is None:
+                continue
+            key = str(entry["id"])
+            old = by_id.get(key)
+            if old is None:
+                by_id[key] = dict(entry)
+                order.append(key)
+                changed = True
+                continue
+            for field in ("role", "type"):
+                new_value = entry.get(field)
+                if new_value and old.get(field) != new_value:
+                    old[field] = new_value
+                    changed = True
+
+        if changed:
+            video_list.peoples = [by_id[k] for k in order]
+            session.flush()
+        return changed
+
+    def _apply_peoples_from_tmdb_data(
+        self,
+        session: Session,
+        video_list: VideoList,
+        tmdb_data: Dict[str, Any],
+    ) -> None:
+        """元数据入库链路：把 tmdb_data 里的 peoples / cast / crew 统一写入。
+
+        修复点：renamer 产出的是 ``metadata["cast"]/[\"crew\"]``（键名 cast/crew），
+        而 import_from_metadata 之前只取 ``metadata["peoples"]`` —— 永远为 None，
+        导致元数据入库链路的演职人员完全丢失。
+        """
+        entries: List[Dict[str, Any]] = []
+
+        raw = tmdb_data.get("peoples")
+        if isinstance(raw, list):
+            entries.extend(
+                [p for p in raw if isinstance(p, dict) and p.get("id") is not None]
+            )
+        elif isinstance(raw, str):
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    entries.extend(
+                        [p for p in parsed if isinstance(p, dict) and p.get("id") is not None]
+                    )
+            except Exception:
+                pass
+
+        entries.extend(
+            self._peoples_from_credits(
+                session, tmdb_data.get("cast") or [], tmdb_data.get("crew") or []
+            )
+        )
+        self._merge_peoples(session, video_list, entries)
 
     # ============================================================
     # TMDB 富信息补全（与 ImportMedia.ts 一致）
@@ -1189,54 +1383,14 @@ class EmyaService:
                 video_list.description = details['overview']
                 session.flush()
 
-            credits_data = details.get('credits')
-            if credits_data:
-                peoples_list: List[Dict[str, Any]] = []
-                for cast_item in (credits_data.get('cast') or [])[:15]:
-                    pid = self.upsert_people(
-                        session=session,
-                        tmdb_id=str(cast_item.get('id', '')),
-                        name=cast_item.get('name', ''),
-                        original_name=cast_item.get('original_name'),
-                        gender=cast_item.get('gender'),
-                        profile_path=cast_item.get('profile_path'),
-                        known_for_department=cast_item.get('known_for_department'),
-                    )
-                    if pid:
-                        peoples_list.append({
-                            'id': pid,
-                            'role': cast_item.get('character', ''),
-                            'type': 'Actor',
-                        })
-
-                seen_tmdb_ids: set = set()
-                for crew_item in (credits_data.get('crew') or []):
-                    crew_tmdb_id = str(crew_item.get('id', ''))
-                    if crew_tmdb_id in seen_tmdb_ids:
-                        continue
-                    if crew_item.get('job') not in ('Director', 'Writer', 'Producer', 'Creator', 'Screenplay'):
-                        continue
-                    seen_tmdb_ids.add(crew_tmdb_id)
-                    pid = self.upsert_people(
-                        session=session,
-                        tmdb_id=crew_tmdb_id,
-                        name=crew_item.get('name', ''),
-                        original_name=crew_item.get('original_name'),
-                        gender=crew_item.get('gender'),
-                        profile_path=crew_item.get('profile_path'),
-                        known_for_department=crew_item.get('known_for_department'),
-                    )
-                    if pid:
-                        peoples_list.append({
-                            'id': pid,
-                            'role': '',
-                            'type': crew_item.get('job', ''),
-                        })
-
-                if peoples_list and not video_list.peoples:
-                    import json
-                    video_list.peoples = json.dumps(peoples_list, ensure_ascii=False)
-                    session.flush()
+            credits_data = details.get('credits') or {}
+            entries = self._peoples_from_credits(
+                session,
+                credits_data.get('cast') or [],
+                credits_data.get('crew') or [],
+            )
+            if entries:
+                self._merge_peoples(session, video_list, entries)
 
             if details.get('genres'):
                 self.create_genres_from_list(session, details['genres'])
@@ -1452,6 +1606,9 @@ class EmyaService:
             if tmdb_data.get("genres"):
                 self.create_genres_from_list(session, tmdb_data["genres"])
 
+            # 1.6 演职人员（role/type 写入 peoples，video_people.type 同步）
+            self._apply_peoples_from_tmdb_data(session, video_list, tmdb_data)
+
             # 2. 创建季和集
             seasons_data = tmdb_data.get("seasons", [])
             for season_data in seasons_data:
@@ -1597,6 +1754,9 @@ class EmyaService:
             if tmdb_data.get("genres"):
                 self.create_genres_from_list(session, tmdb_data["genres"])
 
+            # 1.6 演职人员（role/type 写入 peoples，video_people.type 同步）
+            self._apply_peoples_from_tmdb_data(session, video_list, tmdb_data)
+
             # 2. 添加媒体资源（电影直接关联 video_list；批量预分类 → 零次无效 INSERT）
             if media_files:
                 known = self.classify_content_hashes(
@@ -1678,6 +1838,10 @@ class EmyaService:
             "genres": metadata.get("genres"),
             "origin_country": metadata.get("origin_country"),
             "peoples": metadata.get("peoples"),
+            # renamer 产出的是 cast/crew（不是 peoples），必须一并传下去，
+            # 否则元数据入库链路一条演职人员都不会写
+            "cast": metadata.get("cast") or [],
+            "crew": metadata.get("crew") or [],
             "tagline": metadata.get("tagline"),
         }
 
