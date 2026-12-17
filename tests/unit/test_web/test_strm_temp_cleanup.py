@@ -4,14 +4,19 @@
 文件会残留在网盘**目录**里（不在回收站，定时清理盖不到）。
 """
 
+import threading
+import time
+
 import pytest
 
+from video_organizer.web.routers import strm as strm_module
 from video_organizer.web.routers.strm import (
     _p123_collect_trash_ids,
     _p123_download_id_candidates,
     _p123_handle_redirect,
     _p123_resolve_download_url,
     _p123_trash_temp,
+    _wait_cleanup_idle,
 )
 
 # 线上真实秒传响应（VIP 账号，Reuse 命中已存在条目），两个 FileId 开不一致
@@ -324,7 +329,10 @@ def p123_state(monkeypatch):
 
 
 class TestHandleRedirectCleanup:
-    """无论取直链成功与否，秒传出来的临时文件都必须被清理"""
+    """无论取直链成功与否，秒传出来的临时文件都必须被清理
+
+    清理已改为后台执行，因此断言清理结果前先等 _wait_cleanup_idle()。
+    """
 
     def test_trashes_on_success(self, p123_state):
         client = p123_state(TrashSpy())
@@ -336,6 +344,33 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 302
+        _wait_cleanup_idle()
+        assert client.trash_calls == [4321]
+
+    def test_returns_302_without_waiting_for_trash(self, p123_state, monkeypatch):
+        """清理（可能含重试 sleep）必须在后台，不能拖慢 302 返回。"""
+        gate = threading.Event()
+        client = p123_state(TrashSpy())
+        original = strm_module._p123_trash_temp
+
+        def slow_trash(c, file_id, file_name):
+            gate.wait(timeout=2)
+            return original(c, file_id, file_name)
+
+        monkeypatch.setattr(strm_module, "_p123_trash_temp", slow_trash)
+        start = time.time()
+        response = _p123_handle_redirect(
+            file_size=1024,
+            etag="etag-async-1",
+            file_name="movie.mkv",
+            client_ip="10.0.0.20",
+            s3keyflag="k",
+        )
+        elapsed = time.time() - start
+        assert response.status_code == 302
+        assert elapsed < 0.5, f"302 等了 {elapsed:.2f}s，清理不应阻塞响应"
+        gate.set()
+        _wait_cleanup_idle()
         assert client.trash_calls == [4321]
 
     def test_trashes_when_download_info_raises(self, p123_state):
@@ -348,6 +383,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert client.trash_calls == [4321], "取直链异常时残留文件必须清理"
 
     def test_trashes_when_download_url_empty(self, p123_state):
@@ -360,6 +396,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert client.trash_calls == [4321], "直链为空时残留文件必须清理"
 
     def test_no_trash_when_reuse_miss(self, p123_state):
@@ -375,6 +412,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert client.trash_calls == []
 
     def test_no_trash_when_upload_fails(self, p123_state):
@@ -387,6 +425,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert client.trash_calls == []
 
     def test_no_trash_when_file_id_missing(self, p123_state):
@@ -401,6 +440,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="k",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert client.trash_calls == []
 
     def test_playback_still_succeeds_when_trash_fails(self, p123_state):
@@ -422,6 +462,7 @@ class TestHandleRedirectCleanup:
         )
         assert response.status_code == 302
         assert response.headers["location"] == "https://cdn.example.com/video.mkv"
+        _wait_cleanup_idle()
         assert len(client.trash_calls) == 2
 
     def test_trashes_real_entry_when_ids_differ(self, p123_state):
@@ -440,6 +481,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="1831380981-0",
         )
         assert response.status_code == 302
+        _wait_cleanup_idle()
         # 真实条目 id 必须在删除列表里（旧代码只删 85144550215580，它就是残留的原因）
         assert 40376421 in client.trash_calls
         assert client.trash_calls[0] == 40376421
@@ -540,6 +582,7 @@ class TestHandleRedirectCleanup:
             s3keyflag="1815144622-0",
         )
         assert response.status_code == 500
+        _wait_cleanup_idle()
         assert set(client.trash_calls) == {46103661, 169665180427348}
 
     def test_cached_url_skips_second_upload(self, p123_state):
@@ -554,4 +597,5 @@ class TestHandleRedirectCleanup:
         )
         assert _p123_handle_redirect(**common).status_code == 302
         assert _p123_handle_redirect(**common).status_code == 302
+        _wait_cleanup_idle()
         assert client.trash_calls == [4321], "命中缓存不应再次秒传并删除"

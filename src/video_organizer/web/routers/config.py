@@ -5,20 +5,41 @@
 """
 
 import logging
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..auth import require_admin
 from ..services.state import get_state_manager
 from ...database.session import get_session_local
-from ...database.models import ManualRule, ReleaseGroupMapping, LlmProvider, RuntimeConfig
+from ...database.models import (
+    ManualRule,
+    ReleaseGroupMapping,
+    LlmProvider,
+    RuntimeConfig,
+)
+from ...utils.llm_translator import is_safe_provider_url
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
+
+_SECTION_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+
+
+def _validate_section_name(section: str) -> None:
+    """拒绝带 /、..、方括号等字符的配置节名（防止注入任意 INI 节）。"""
+    if not _SECTION_NAME_RE.fullmatch(str(section)):
+        raise HTTPException(status_code=400, detail=f"非法的配置节名: {section}")
+
+
+def _validate_llm_api_url(url: Any) -> None:
+    if not is_safe_provider_url(str(url or "")):
+        raise HTTPException(status_code=400, detail="不安全的 LLM Provider API URL")
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -39,6 +60,7 @@ class ConfigResponse(BaseModel):
 
 
 # ===== DB Config Request Models =====
+
 
 class ManualRuleCreateRequest(BaseModel):
     rule_text: str
@@ -76,12 +98,24 @@ async def get_manual_rules():
     try:
         with get_session_local()() as db:
             rules = db.query(ManualRule).order_by(ManualRule.sort_order).all()
-            return {"success": True, "rules": [
-                {"id": r.id, "rule_text": r.rule_text, "enabled": r.enabled, "sort_order": r.sort_order,
-                 "created_at": r.created_at.isoformat() if r.created_at else None,
-                 "updated_at": r.updated_at.isoformat() if r.updated_at else None}
-                for r in rules
-            ]}
+            return {
+                "success": True,
+                "rules": [
+                    {
+                        "id": r.id,
+                        "rule_text": r.rule_text,
+                        "enabled": r.enabled,
+                        "sort_order": r.sort_order,
+                        "created_at": (
+                            r.created_at.isoformat() if r.created_at else None
+                        ),
+                        "updated_at": (
+                            r.updated_at.isoformat() if r.updated_at else None
+                        ),
+                    }
+                    for r in rules
+                ],
+            }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取手动规则失败: {e}")
 
@@ -143,12 +177,25 @@ async def delete_manual_rule(rule_id: int):
 async def get_release_groups():
     try:
         with get_session_local()() as db:
-            groups = db.query(ReleaseGroupMapping).order_by(ReleaseGroupMapping.group_name).all()
-            return {"success": True, "groups": [
-                {"id": g.id, "group_name": g.group_name, "content_type": g.content_type,
-                 "created_at": g.created_at.isoformat() if g.created_at else None}
-                for g in groups
-            ]}
+            groups = (
+                db.query(ReleaseGroupMapping)
+                .order_by(ReleaseGroupMapping.group_name)
+                .all()
+            )
+            return {
+                "success": True,
+                "groups": [
+                    {
+                        "id": g.id,
+                        "group_name": g.group_name,
+                        "content_type": g.content_type,
+                        "created_at": (
+                            g.created_at.isoformat() if g.created_at else None
+                        ),
+                    }
+                    for g in groups
+                ],
+            }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取字幕组映射失败: {e}")
 
@@ -157,9 +204,11 @@ async def get_release_groups():
 async def create_release_group(request: ReleaseGroupCreateRequest):
     try:
         with get_session_local()() as db:
-            existing = db.query(ReleaseGroupMapping).filter(
-                ReleaseGroupMapping.group_name == request.group_name
-            ).first()
+            existing = (
+                db.query(ReleaseGroupMapping)
+                .filter(ReleaseGroupMapping.group_name == request.group_name)
+                .first()
+            )
             if existing:
                 raise HTTPException(status_code=409, detail="字幕组已存在")
             group = ReleaseGroupMapping(
@@ -180,7 +229,11 @@ async def create_release_group(request: ReleaseGroupCreateRequest):
 async def update_release_group(group_id: int, request: ReleaseGroupCreateRequest):
     try:
         with get_session_local()() as db:
-            group = db.query(ReleaseGroupMapping).filter(ReleaseGroupMapping.id == group_id).first()
+            group = (
+                db.query(ReleaseGroupMapping)
+                .filter(ReleaseGroupMapping.id == group_id)
+                .first()
+            )
             if not group:
                 raise HTTPException(status_code=404, detail="字幕组不存在")
             group.group_name = request.group_name
@@ -198,7 +251,11 @@ async def update_release_group(group_id: int, request: ReleaseGroupCreateRequest
 async def delete_release_group(group_id: int):
     try:
         with get_session_local()() as db:
-            group = db.query(ReleaseGroupMapping).filter(ReleaseGroupMapping.id == group_id).first()
+            group = (
+                db.query(ReleaseGroupMapping)
+                .filter(ReleaseGroupMapping.id == group_id)
+                .first()
+            )
             if not group:
                 raise HTTPException(status_code=404, detail="字幕组不存在")
             db.delete(group)
@@ -216,20 +273,34 @@ async def get_llm_providers():
     try:
         with get_session_local()() as db:
             providers = db.query(LlmProvider).order_by(LlmProvider.weight.desc()).all()
-            return {"success": True, "providers": [
-                {"id": p.id, "name": p.name, "api_url": p.api_url, "api_key": '***' if p.api_key else '',
-                 "has_key": bool(p.api_key),
-                 "model": p.model, "enabled": p.enabled, "weight": p.weight,
-                 "timeout": p.timeout, "max_retries": p.max_retries,
-                 "created_at": p.created_at.isoformat() if p.created_at else None}
-                for p in providers
-            ]}
+            return {
+                "success": True,
+                "providers": [
+                    {
+                        "id": p.id,
+                        "name": p.name,
+                        "api_url": p.api_url,
+                        "api_key": "***" if p.api_key else "",
+                        "has_key": bool(p.api_key),
+                        "model": p.model,
+                        "enabled": p.enabled,
+                        "weight": p.weight,
+                        "timeout": p.timeout,
+                        "max_retries": p.max_retries,
+                        "created_at": (
+                            p.created_at.isoformat() if p.created_at else None
+                        ),
+                    }
+                    for p in providers
+                ],
+            }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取 LLM 提供商失败: {e}")
 
 
 @router.post("/db/llm-providers", status_code=201)
 async def create_llm_provider(request: LlmProviderCreateRequest):
+    _validate_llm_api_url(request.api_url)
     try:
         with get_session_local()() as db:
             provider = LlmProvider(
@@ -252,6 +323,7 @@ async def create_llm_provider(request: LlmProviderCreateRequest):
 
 @router.put("/db/llm-providers/{provider_id}")
 async def update_llm_provider(provider_id: int, request: LlmProviderCreateRequest):
+    _validate_llm_api_url(request.api_url)
     try:
         with get_session_local()() as db:
             p = db.query(LlmProvider).filter(LlmProvider.id == provider_id).first()
@@ -297,11 +369,20 @@ async def get_runtime_config():
     try:
         with get_session_local()() as db:
             items = db.query(RuntimeConfig).order_by(RuntimeConfig.key).all()
-            return {"success": True, "configs": [
-                {"key": c.key, "value": c.value, "description": c.description,
-                 "updated_at": c.updated_at.isoformat() if c.updated_at else None}
-                for c in items
-            ]}
+            return {
+                "success": True,
+                "configs": [
+                    {
+                        "key": c.key,
+                        "value": c.value,
+                        "description": c.description,
+                        "updated_at": (
+                            c.updated_at.isoformat() if c.updated_at else None
+                        ),
+                    }
+                    for c in items
+                ],
+            }
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"获取运行时配置失败: {e}")
 
@@ -310,10 +391,15 @@ async def get_runtime_config():
 async def update_runtime_config(config_key: str, request: RuntimeConfigUpdateRequest):
     try:
         with get_session_local()() as db:
-            item = db.query(RuntimeConfig).filter(RuntimeConfig.key == config_key).first()
+            item = (
+                db.query(RuntimeConfig).filter(RuntimeConfig.key == config_key).first()
+            )
             if not item:
-                item = RuntimeConfig(key=config_key, value=request.value,
-                                     description=request.description or "")
+                item = RuntimeConfig(
+                    key=config_key,
+                    value=request.value,
+                    description=request.description or "",
+                )
                 db.add(item)
             else:
                 item.value = request.value
@@ -348,7 +434,8 @@ async def get_config_section(section: str):
         if section not in config:
             raise HTTPException(status_code=404, detail=f"配置节 '{section}' 不存在")
         return ConfigResponse(
-            success=True, message=f"获取配置节 '{section}' 成功",
+            success=True,
+            message=f"获取配置节 '{section}' 成功",
             config={section: config[section]},
         )
     except HTTPException:
@@ -361,17 +448,25 @@ async def get_config_section(section: str):
 @router.put("/item", response_model=ConfigResponse)
 async def update_config_item(request: ConfigUpdateRequest):
     try:
+        _validate_section_name(request.section)
+        if request.section.startswith("llm_provider_") and request.key == "api_url":
+            _validate_llm_api_url(request.value)
         state = get_state_manager()
         config = state.get_config()
         config_path = state.get_config_path()
         if request.section not in config:
-            raise HTTPException(status_code=404, detail=f"配置节 '{request.section}' 不存在")
+            raise HTTPException(
+                status_code=404, detail=f"配置节 '{request.section}' 不存在"
+            )
         config[request.section][request.key] = request.value
         if config_path:
             from ...core.config_loader import update_config
+
             update_config(config, config_path)
         return ConfigResponse(
-            success=True, message=f"配置项 '{request.section}.{request.key}' 已更新", config=config,
+            success=True,
+            message=f"配置项 '{request.section}.{request.key}' 已更新",
+            config=config,
         )
     except HTTPException:
         raise
@@ -383,6 +478,9 @@ async def update_config_item(request: ConfigUpdateRequest):
 @router.put("/section", response_model=ConfigResponse)
 async def update_config_section(request: ConfigSectionUpdateRequest):
     try:
+        _validate_section_name(request.section)
+        if request.section.startswith("llm_provider_") and "api_url" in request.values:
+            _validate_llm_api_url(request.values.get("api_url"))
         state = get_state_manager()
         config = state.get_config()
         config_path = state.get_config_path()
@@ -391,12 +489,17 @@ async def update_config_section(request: ConfigSectionUpdateRequest):
         config[request.section].update(request.values)
         if config_path:
             from ...core.config_loader import update_config, load_config
+
             update_config(config, config_path)
             new_config = load_config(config_path)
             state.set_config(new_config, config_path)
         else:
             state.set_config(config, config_path)
-        return ConfigResponse(success=True, message=f"配置节 '{request.section}' 已更新", config=config)
+        return ConfigResponse(
+            success=True, message=f"配置节 '{request.section}' 已更新", config=config
+        )
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"更新配置节失败: {e}")
         raise HTTPException(status_code=500, detail=f"更新配置节失败: {e}")
@@ -405,6 +508,7 @@ async def update_config_section(request: ConfigSectionUpdateRequest):
 @router.delete("/section/{section}", response_model=ConfigResponse)
 async def delete_config_section(section: str):
     try:
+        _validate_section_name(section)
         state = get_state_manager()
         config = state.get_config()
         config_path = state.get_config_path()
@@ -413,17 +517,21 @@ async def delete_config_section(section: str):
         del config[section]
         if config_path:
             from ...core.config_loader import update_config, load_config
+
             update_config(config, config_path)
             new_config = load_config(config_path)
             state.set_config(new_config, config_path)
         else:
             state.set_config(config, config_path)
-        return ConfigResponse(success=True, message=f"配置节 '{section}' 已删除", config=config)
+        return ConfigResponse(
+            success=True, message=f"配置节 '{section}' 已删除", config=config
+        )
     except HTTPException:
         raise
     except Exception as e:
         logger.error(f"删除配置节失败: {e}")
         raise HTTPException(status_code=500, detail=f"删除配置节失败: {e}")
+
 
 @router.post("/reload", response_model=ConfigResponse)
 async def reload_config():
@@ -433,6 +541,7 @@ async def reload_config():
         if not config_path or not config_path.exists():
             raise HTTPException(status_code=404, detail="配置文件不存在")
         from ...core.config_loader import load_config
+
         new_config = load_config(config_path)
         state.set_config(new_config, config_path)
         return ConfigResponse(success=True, message="配置已重新加载", config=new_config)
@@ -455,7 +564,7 @@ async def get_config_schema():
                 "supported_extensions": "支持的视频扩展名列表",
                 "use_polling": "是否使用轮询模式",
                 "polling_interval": "轮询模式扫描间隔（秒）",
-            }
+            },
         },
         "tmdb": {
             "description": "TMDB API 配置",
@@ -463,7 +572,7 @@ async def get_config_schema():
                 "api_key": "TMDB API 密钥",
                 "language": "语言代码（如 zh-CN）",
                 "region": "地区代码（如 CN）",
-            }
+            },
         },
         "logging": {
             "description": "日志配置",
@@ -472,7 +581,7 @@ async def get_config_schema():
                 "file": "日志文件路径",
                 "max_bytes": "单个日志文件最大大小",
                 "backup_count": "日志文件备份数量",
-            }
+            },
         },
         "p123": {
             "description": "123云盘配置",
@@ -480,7 +589,7 @@ async def get_config_schema():
                 "token": "123云盘 API Token",
                 "organize_source_id": "整理源目录ID",
                 "organize_target_id": "整理目标目录ID",
-            }
+            },
         },
         "naming": {
             "description": "命名规则配置",
@@ -488,7 +597,7 @@ async def get_config_schema():
                 "tv_show": "电视剧命名模板",
                 "movie": "电影命名模板",
                 "anime": "动漫命名模板",
-            }
+            },
         },
         "processing": {
             "description": "处理配置",
@@ -496,7 +605,7 @@ async def get_config_schema():
                 "auto_upload": "是否自动上传",
                 "delete_after_upload": "上传后是否删除源文件",
                 "max_upload_workers": "最大上传工作线程数",
-            }
+            },
         },
     }
     return {"success": True, "schema": schema}

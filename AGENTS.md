@@ -422,6 +422,60 @@
 4. `black` / `mypy` / `flake8` 均无干净基线（见上），仓库无 CI 门禁；
    `.github/workflows/build.yml` 只做打包构建。
 
+## 安全现状与待办（下次做）
+
+### 已修复（2026-12-17 线上已部署）
+
+- 公开路径收敛为精确白名单：`/api/health`、`/static/`、`/api/auth/login`、
+  `/api/auth/first-run-credentials`；不再把整个 `/api/auth/` 或 WebSocket 路径公开。
+- 管理类路由统一 `require_admin`（API Key 视为完全信任）；配置/用户/API Key/手动处理/
+  日志/任务/网盘整理/回收站/下载器接口均要求管理员。
+- 每次请求校验令牌对应用户仍存在且启用，删除/禁用用户后旧 JWT 立即失效；
+  WebSocket 连接后第一条消息必须是 `{type:"auth", token}`（或 query `token`/`api_key`），
+  未认证以 `1008` 关闭；日志 WebSocket 还要求管理员角色。
+- `config` 写入校验：section 名仅 `[A-Za-z0-9_]+`；LLM provider URL 拒绝云元数据/
+  链路本地/保留地址，且 LLM 请求禁用重定向（`allow_redirects=False`）。
+- `manual.process`/`process-batch` 只允许配置中的媒体后缀；防止把 `config.ini`、
+  数据库、Python 源码当视频处理。
+- Pan123 / Yun139 客户端并发登录加锁；strm 302 代理路由改为同步 `def` 并放到
+  FastAPI 线程池；临时文件清理移到后台线程池，不阻塞 302 返回。
+- 注意：`web/auth.py:require_admin()` 的数据库相对导入是 `from ..database`
+  （`web` 包只有两级）；写成 `...database` 会在已登录管理员请求时抛
+  `ModuleNotFoundError: No module named 'src.database'`，已有回归测试锁定。
+
+### 明确不做 / 保留现状
+
+- **`strm.py` 的 302 代理路由不加登录认证**：`/createSecondUpload/...`、
+  `/139getDownloadUrl/...`、`/139createGetDownloadUrl/...`、`/redirect/...` 等要直接给
+  Emby/STRM 客户端请求，加认证会破坏现有播放链路。当前安全模型是依赖对方不知道
+  路由前缀、参数/hash 规则和文件 ID，**不要把这些规则、真实示例 URL 或调试日志**
+  发到公开渠道/前端/文档；也不要在日志里打印完整签名 URL。若未来要更强隔离，
+  应走「HMAC 签名 URL + 短 TTL」或网络层隔离，不要直接挂 `Depends(require_admin)`。
+
+### 下次待办（按优先级）
+
+1. **登录限速/失败锁定**：`/api/auth/login` 按 IP + 用户名做滑动窗口限速和退避
+   （例如 5 次失败/15 分钟，返回 429 并记录审计日志）；不要只信任可伪造的
+   `X-Forwarded-For`，代理头信任需可配置；避免锁定可被用于 DoS 合法账号。
+2. **改密权限与令牌吊销**：`change_password` 目前只校验旧密码，需限制为本人或
+   管理员；改密后让旧 JWT 立即失效（可用 `token_version` 或比较 JWT `iat` 与
+   `AuthUser.updated_at`）。
+3. **日志脱敏与读取上限**：`/api/logs/content|tail|search` 限制行数/字节数；对
+   token、password、api_key、authorization、cookie、签名查询串做脱敏；确保日志
+   文件名仍有路径穿越防护。
+4. **API Key 权限范围**：当前 API Key 等同管理员；增加 scope（只读/管理/STRM）或
+   至少区分只读 Key，默认最小权限。
+5. **CORS 收紧**：检查并移除 `allow_origins=["*"]` + credentials 的组合，改为配置
+   化白名单。
+6. **`manual/scan`、`manual/browse` 根目录限制**：限制在配置的媒体目录/允许根内，
+   拒绝任意文件系统路径。
+7. **首次运行凭证保护**：`/api/auth/first-run-credentials` 仅允许本机 loopback 或
+   一次性交付，避免首次启动时局域网/公网直接拿到管理员密码。
+8. **文件权限**：`config.ini`、`video_organizer.db` 保持 `600`（容器以 root 运行时
+   不影响读取）；升级脚本/部署脚本检查权限。
+9. **云侧与凭据**：已泄露的旧凭据（123/139/189、emos、MySQL、Telegram、TMDB、LLM、
+   media_tracker、frp、SSH 等）必须全部轮换；定期检查网盘登录设备/回收站和云端审计。
+
 ## 调试
 
 ### 启动测试服务器（避免卡住）
@@ -446,11 +500,15 @@ python -c "import sys; sys.path.insert(0,'src'); from pathlib import Path; p=Pat
   - `POST /api/auth/login` → `access_token`，后续 `Authorization: Bearer <token>`
     （Bearer 校验失败时还会回退尝试把它当 API Key）
   - `X-API-Key: <key>`（`/api/apikeys` 增删改查，哈希存库）
-- 免认证路径前缀（`web/auth.py: PUBLIC_PATHS`）: `/api/auth/`、`/static/`、
-  `/api/health`、`/api/tasks/ws/`、`/api/logs/ws/`
+- 公开路径（`web/auth.py: PUBLIC_PATHS` / `PUBLIC_EXACT_PATHS`）：仅 `/static/`、
+  `/api/health`、精确匹配 `/api/auth/login` 和 `/api/auth/first-run-credentials`；
+  其他 `/api/*` 均需认证；WebSocket 路径不在 HTTP 公开名单内。
+- WebSocket 认证：连接后第一条消息 `{"type":"auth", "token": "..."}`，也支持
+  query `?token=...` 或 `?api_key=...`；失败以关闭码 `1008` 断开。
 - `POST /api/manual/validate` — 文件名识别验证（传 `{"file_path": "..."}`），
   详见 `docs/api-manual-validate.md`
-- `GET /api/auth/first-run-credentials` — 首次运行随机密码
+- `GET /api/auth/first-run-credentials` — 首次运行随机密码（当前已改为登录后清除内存凭证；
+  仍建议后续限制为仅本机访问）
 - 其他路由前缀: `/api/config`、`/api/tasks`、`/api/logs`、`/api/manual`、
   `/api/downloaders`、`/api/organize/{provider}/status|files|count|run|cancel|progress`；
   STRM 代理路由无 `/api` 前缀

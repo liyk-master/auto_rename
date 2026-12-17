@@ -13,9 +13,18 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from ..services.state import get_state_manager
-from ..auth import create_token, verify_token, hash_password, verify_password
+from ..auth import (
+    create_token,
+    verify_token,
+    hash_password,
+    verify_password,
+    require_admin,
+)
 from ...database.models import AuthUser
-from ...database.config_operations import get_first_run_credentials
+from ...database.config_operations import (
+    clear_first_run_credentials,
+    get_first_run_credentials,
+)
 from ...database.session import get_db
 
 logger = logging.getLogger(__name__)
@@ -24,6 +33,7 @@ router = APIRouter()
 
 
 # ===== 请求/响应模型 =====
+
 
 class LoginRequest(BaseModel):
     username: str
@@ -70,6 +80,7 @@ class PasswordChangeRequest(BaseModel):
 
 # ===== 首次运行凭证 =====
 
+
 @router.get("/first-run-credentials")
 async def first_run_credentials():
     """返回首次运行生成的临时账号密码（仅首次运行有效，登录后失效）"""
@@ -85,14 +96,13 @@ async def first_run_credentials():
 
 # ===== 登录 =====
 
+
 @router.post("/login", response_model=LoginResponse)
 async def login(request: LoginRequest, db: Session = Depends(get_db)):
     """
     用户登录 — 从 DB AuthUser 表验证，支持明文回退。
     """
-    user = db.query(AuthUser).filter(
-        AuthUser.username == request.username
-    ).first()
+    user = db.query(AuthUser).filter(AuthUser.username == request.username).first()
 
     if user is None:
         raise HTTPException(status_code=401, detail="用户名或密码错误")
@@ -114,6 +124,7 @@ async def login(request: LoginRequest, db: Session = Depends(get_db)):
         db.commit()
 
     token = create_token(request.username)
+    clear_first_run_credentials()
     logger.info(f"用户 '{request.username}' 登录成功")
 
     return LoginResponse(
@@ -141,21 +152,32 @@ async def get_current_user(request: Request):
 
 # ===== 用户 CRUD =====
 
+
 @router.get("/users", response_model=UserListResponse)
-async def list_users(db: Session = Depends(get_db)):
-    """获取所有用户"""
+async def list_users(request: Request, db: Session = Depends(get_db)):
+    """获取所有用户（仅管理员）"""
+    require_admin(request)
     users = db.query(AuthUser).order_by(AuthUser.id).all()
-    return UserListResponse(users=[
-        UserResponse(
-            id=u.id, username=u.username, role=u.role,
-            enabled=u.enabled, created_at=u.created_at,
-        ) for u in users
-    ])
+    return UserListResponse(
+        users=[
+            UserResponse(
+                id=u.id,
+                username=u.username,
+                role=u.role,
+                enabled=u.enabled,
+                created_at=u.created_at,
+            )
+            for u in users
+        ]
+    )
 
 
 @router.post("/users")
-async def create_user(req: UserCreateRequest, db: Session = Depends(get_db)):
-    """创建用户"""
+async def create_user(
+    req: UserCreateRequest, request: Request, db: Session = Depends(get_db)
+):
+    """创建用户（仅管理员）"""
+    require_admin(request)
     exists = db.query(AuthUser).filter(AuthUser.username == req.username).first()
     if exists:
         raise HTTPException(status_code=400, detail="用户名已存在")
@@ -172,22 +194,35 @@ async def create_user(req: UserCreateRequest, db: Session = Depends(get_db)):
     db.commit()
     db.refresh(user)
     logger.info(f"创建用户: {user.username} (role={user.role})")
-    return {"success": True, "user": {
-        "id": user.id, "username": user.username,
-        "role": user.role, "enabled": user.enabled,
-    }}
+    return {
+        "success": True,
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "role": user.role,
+            "enabled": user.enabled,
+        },
+    }
 
 
 @router.put("/users/{user_id}")
-async def update_user(user_id: int, req: UserUpdateRequest, db: Session = Depends(get_db)):
-    """更新用户"""
+async def update_user(
+    user_id: int,
+    req: UserUpdateRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """更新用户（仅管理员）"""
+    require_admin(request)
     user = db.query(AuthUser).filter(AuthUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
     if req.username is not None:
-        conflict = db.query(AuthUser).filter(
-            AuthUser.username == req.username, AuthUser.id != user_id
-        ).first()
+        conflict = (
+            db.query(AuthUser)
+            .filter(AuthUser.username == req.username, AuthUser.id != user_id)
+            .first()
+        )
         if conflict:
             raise HTTPException(status_code=400, detail="用户名已被占用")
         user.username = req.username
@@ -204,8 +239,9 @@ async def update_user(user_id: int, req: UserUpdateRequest, db: Session = Depend
 
 
 @router.delete("/users/{user_id}")
-async def delete_user(user_id: int, db: Session = Depends(get_db)):
-    """删除用户"""
+async def delete_user(user_id: int, request: Request, db: Session = Depends(get_db)):
+    """删除用户（仅管理员）"""
+    require_admin(request)
     user = db.query(AuthUser).filter(AuthUser.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
@@ -217,7 +253,9 @@ async def delete_user(user_id: int, db: Session = Depends(get_db)):
 
 @router.put("/users/{user_id}/password")
 async def change_password(
-    user_id: int, req: PasswordChangeRequest, request: Request,
+    user_id: int,
+    req: PasswordChangeRequest,
+    request: Request,
     db: Session = Depends(get_db),
 ):
     """修改密码（需要旧密码验证）"""

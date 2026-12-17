@@ -321,7 +321,6 @@ class Pan123Client:
                 if data.get("code") == 200:
                     self.token = data["data"]["token"]
                     self.expire = _parse_expire(data["data"].get("expire"))
-                    self._session.headers["authorization"] = f"Bearer {self.token}"
                     self._save_token()
                     logger.info("123云盘登录成功")
                     return True
@@ -344,14 +343,18 @@ class Pan123Client:
                 return False
 
     def ensure_auth(self):
-        if not self.token:
-            if self.username and self.password:
+        # 提前快速判断，避免并发请求都进登录锁；真正刷新时在锁内再检查一次。
+        if self.token and not self._token_near_expiry():
+            return
+        with self._auth_lock:
+            if not self.token:
+                if self.username and self.password:
+                    self.login()
+                else:
+                    raise ValueError("Pan123Client 未配置 token 或用户名密码")
+            elif self._token_near_expiry():
+                logger.info("123 token 即将过期，提前刷新")
                 self.login()
-            else:
-                raise ValueError("Pan123Client 未配置 token 或用户名密码")
-        elif self._token_near_expiry():
-            logger.info("123 token 即将过期，提前刷新")
-            self.login()
 
     # ----- 核心请求方法 -----
 
@@ -376,11 +379,19 @@ class Pan123Client:
         is_retry = 0
         while True:
             try:
+                # 每次请求显式带 Authorization，登录刷新 token 时不再改共享
+                # session.headers，避免线程池并发请求期间读到被修改的头部。
+                headers = (
+                    {"authorization": f"Bearer {self.token}"}
+                    if self.token
+                    else None
+                )
                 resp = self._session.request(
                     method,
                     api_url,
                     json=json_data,
                     params=params,
+                    headers=headers,
                 )
                 body = resp.json()
                 code = body.get("code")

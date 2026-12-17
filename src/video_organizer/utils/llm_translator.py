@@ -3,11 +3,48 @@ import requests
 import json
 import random
 import re
+from ipaddress import ip_address
 from typing import List, Union, Optional, Dict, Any
+from urllib.parse import urlparse
 from dataclasses import dataclass, field
 from enum import Enum
 
 logger = logging.getLogger(__name__)
+
+# 明确禁止的云元数据/链路本地地址，防止通过可配置的 api_url 读取云凭据。
+_BLOCKED_PROVIDER_HOSTS = {
+    "100.100.100.200",
+    "100.100.200.200",
+    "169.254.169.254",
+    "metadata.google.internal",
+    "metadata.tencentyun.com",
+    "fd00:ec2::254",
+}
+
+
+def is_safe_provider_url(url: str) -> bool:
+    """校验 LLM Provider URL，阻止明显的 SSRF 目标（只允许 http/https）。"""
+    try:
+        parsed = urlparse(str(url).strip())
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower().strip("[]")
+        if not host or host in _BLOCKED_PROVIDER_HOSTS:
+            return False
+        if host.endswith(".metadata.google.internal"):
+            return False
+        try:
+            ip = ip_address(host)
+            if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
+                return False
+            if ip.version == 6 and ip.is_reserved:
+                return False
+        except ValueError:
+            # 域名（包括局域网网关域名）允许；但禁止直接以 localhost 访问元数据
+            pass
+        return True
+    except Exception:
+        return False
 
 
 class LoadBalanceStrategy(Enum):
@@ -301,6 +338,12 @@ class LLMTranslator:
         normal_failures = 0
         attempt = 0
 
+        if not is_safe_provider_url(provider.api_url):
+            logger.warning(
+                f"LLMTranslator: Provider '{provider.name}' 的 API URL 被安全策略拒绝"
+            )
+            return None
+
         while normal_failures < provider.max_retries:
             attempt += 1
             payload = {
@@ -328,7 +371,13 @@ class LLMTranslator:
                     headers=headers,
                     json=payload,
                     timeout=provider.timeout,
+                    allow_redirects=False,
                 )
+                status_code = getattr(response, "status_code", 200)
+                if isinstance(status_code, int) and status_code >= 300:
+                    raise requests.exceptions.RequestException(
+                        f"Provider 返回异常状态码 {status_code}（不跟随重定向）"
+                    )
                 response.raise_for_status()
 
                 result = response.json()

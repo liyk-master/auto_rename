@@ -13,13 +13,13 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from ..auth import hash_api_key
+from ..auth import hash_api_key, require_admin
 from ...database.models import AuthApiKey
 from ...database.session import get_db
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 class ApiKeyCreateRequest(BaseModel):
@@ -53,18 +53,22 @@ def _generate_api_key() -> str:
 async def list_api_keys(db: Session = Depends(get_db)):
     """获取所有 API Key（不返回明文）"""
     keys = db.query(AuthApiKey).order_by(AuthApiKey.id).all()
-    return ApiKeyListResponse(api_keys=[
-        ApiKeyResponse(
-            id=k.id, name=k.name, enabled=k.enabled,
-            created_at=k.created_at, last_used_at=k.last_used_at,
-        ) for k in keys
-    ])
+    return ApiKeyListResponse(
+        api_keys=[
+            ApiKeyResponse(
+                id=k.id,
+                name=k.name,
+                enabled=k.enabled,
+                created_at=k.created_at,
+                last_used_at=k.last_used_at,
+            )
+            for k in keys
+        ]
+    )
 
 
 @router.post("")
-async def create_api_key(
-    req: ApiKeyCreateRequest, db: Session = Depends(get_db)
-):
+async def create_api_key(req: ApiKeyCreateRequest, db: Session = Depends(get_db)):
     """创建 API Key，返回明文 key（仅此一次展示）"""
     api_key = _generate_api_key()
     now = datetime.now()

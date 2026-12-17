@@ -12,9 +12,10 @@
 import logging
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..auth import require_admin
 from ..services.state import get_state_manager
 from ...core.recycle_cleaner import (
     RecycleCleaner,
@@ -26,7 +27,7 @@ from ...core.recycle_cleaner.base import get_provider_class
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 
 class RunRequest(BaseModel):

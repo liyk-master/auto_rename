@@ -10,6 +10,7 @@ import json
 import logging
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from typing import Any, Optional
 from urllib.parse import unquote, urlparse, parse_qs
@@ -23,10 +24,59 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# 这些路由内部都调用阻塞的 requests。FastAPI 对 async def 直接在事件循环里执行，
+# 多个并发预热/播放请求会互相排队；写成普通 def 后由 FastAPI 放到线程池并行执行。
+
 # ==================== 下载链接缓存 ====================
 _strm_cache: dict[str, dict] = {}
 _cache_lock = threading.Lock()
 CACHE_DEFAULT_TTL = 300
+
+# 临时文件清理不阻塞 302：123 每个 id 失败会 sleep(0.5) 重试，139 要轮询
+# check_task（最多 10 次 × 1s），189 也要轮询删除任务。播放只需要直链，
+# 临时文件收尾交给后台线程池，避免把首播拖慢几秒。
+_cleanup_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="strm-cleanup")
+_cleanup_futures: set = set()
+_cleanup_futures_lock = threading.Lock()
+
+
+def _cleanup_done(fut: Future) -> None:
+    with _cleanup_futures_lock:
+        _cleanup_futures.discard(fut)
+    exc = fut.exception()
+    if exc is not None:
+        logger.warning(f"后台清理临时文件异常: {exc}")
+
+
+def _run_cleanup(name: str, fn, *args) -> Optional[Future]:
+    """提交临时文件清理任务，不等待结果。"""
+    try:
+        fut = _cleanup_pool.submit(fn, *args)
+    except Exception as e:
+        logger.warning(f"提交 {name} 临时文件清理任务失败: {e}")
+        return None
+    with _cleanup_futures_lock:
+        _cleanup_futures.add(fut)
+    fut.add_done_callback(_cleanup_done)
+    return fut
+
+
+def _wait_cleanup_idle(timeout: float = 10.0) -> None:
+    """等待已提交的后台清理结束（测试 / 优雅退出用）。"""
+    deadline = time.time() + timeout
+    while True:
+        with _cleanup_futures_lock:
+            pending = list(_cleanup_futures)
+        if not pending:
+            return
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            return
+        for fut in pending:
+            try:
+                fut.result(timeout=remaining)
+            except Exception:
+                pass
 
 
 def _cache_key(prefix: str, client_ip: str, *parts: str) -> str:
@@ -175,8 +225,34 @@ def _cloud189_get_download_url(
 # ==================== Cloud189 秒传代理 ====================
 
 
+def _cleanup_cloud189_temp(
+    client: Any,
+    file_id: str,
+    file_name: str,
+    family_id: Optional[str] = None,
+) -> None:
+    """后台删除 Cloud189 秒传临时文件（含任务轮询）。"""
+    try:
+        delete_result = client.delete_file(
+            file_id=file_id,
+            file_name=file_name,
+            familyId=family_id or 0,
+        )
+        task_id = delete_result.get("taskId")
+        if task_id:
+            check_result = client.check_batch_task(
+                task_id, family_id=str(family_id or 0)
+            )
+            if check_result.get("successedCount", 0) > 0:
+                logger.info(f"Cloud189 临时文件已删除: {file_name}")
+            else:
+                logger.warning(f"Cloud189 删除文件可能失败: {check_result}")
+    except Exception as e:
+        logger.warning(f"删除 Cloud189 临时文件失败: {e}")
+
+
 @router.get("/createSecondUpload/{fileMd5}/{fileSize}/{sliceMd5}/{fileName}")
-async def cloud189_second_upload(
+def cloud189_second_upload(
     fileMd5: str,
     fileSize: int,
     sliceMd5: str,
@@ -238,24 +314,15 @@ async def cloud189_second_upload(
     if not download_url:
         return JSONResponse(status_code=500, content={"error": "获取直链失败"})
 
-    # 删除临时文件（提交 + 轮询确认）
-    try:
-        delete_result = client.delete_file(
-            file_id=result.user_file_id,
-            file_name=decoded_name,
-            familyId=family_id or 0,
-        )
-        task_id = delete_result.get("taskId")
-        if task_id:
-            check_result = client.check_batch_task(
-                task_id, family_id=str(family_id or 0)
-            )
-            if check_result.get("successedCount", 0) > 0:
-                logger.info(f"Cloud189 临时文件已删除: {decoded_name}")
-            else:
-                logger.warning(f"Cloud189 删除文件可能失败: {check_result}")
-    except Exception as e:
-        logger.warning(f"删除 Cloud189 临时文件失败: {e}")
+    # 临时文件后台删除（含轮询），不阻塞 302 返回
+    _run_cleanup(
+        "Cloud189",
+        _cleanup_cloud189_temp,
+        client,
+        result.user_file_id,
+        decoded_name,
+        family_id,
+    )
 
     # 缓存 + 302
     ttl = _extract_ttl_from_url(download_url)
@@ -271,8 +338,34 @@ async def cloud189_second_upload(
 # ==================== Yun139 秒传代理 ====================
 
 
+def _cleanup_yun139_temp(client: Any, file_id: str) -> None:
+    """后台把 139 秒传临时文件移入回收站（含 check_task 轮询）。"""
+    try:
+        delete_result = client._request(
+            "/hcy/recyclebin/batchTrash", {"fileIds": [file_id]}, is_personal=True
+        )
+        task_id = delete_result.get("data", {}).get("taskId", "")
+        if not task_id:
+            return
+        check_result = client.check_task(task_id, is_personal=True)
+        task_status = check_result.get("data", {}).get("taskInfo", {}).get("status", "")
+        if task_status == "Succeed":
+            err_codes = [
+                r.get("errCode", "")
+                for r in check_result.get("data", {}).get("batchFileResults", [])
+            ]
+            all_ok = all(c == "0000" for c in err_codes)
+            logger.info(
+                f"Yun139 删除任务 {task_id} 完成: status={task_status}, errCodes={err_codes}, allOk={all_ok}"
+            )
+        else:
+            logger.warning(f"Yun139 删除任务 {task_id} 未成功: status={task_status}")
+    except Exception as e:
+        logger.warning(f"删除 Yun139 临时文件失败: {e}")
+
+
 @router.get("/139getDownloadUrl/{sha256}/{size}/{fileName}")
-async def yun139_download_url(
+def yun139_download_url(
     sha256: str,
     size: int,
     fileName: str,
@@ -365,43 +458,16 @@ async def yun139_download_url(
 
     logger.info(f"Yun139 秒传成功，文件ID: {file_id}, 直链: {download_url[:100]}...")
 
-    # 删除临时文件（移入回收站）
+    # 临时文件后台删除（含 check_task 轮询），不阻塞 302 返回
     if upload_data.get("rapidUpload"):
-        try:
-            delete_data = {"fileIds": [file_id]}
-            delete_result = client._request(
-                "/hcy/recyclebin/batchTrash", delete_data, is_personal=True
-            )
-            task_id = delete_result.get("data", {}).get("taskId", "")
-            if task_id:
-                check_result = client.check_task(task_id, is_personal=True)
-                task_status = (
-                    check_result.get("data", {}).get("taskInfo", {}).get("status", "")
-                )
-                if task_status == "Succeed":
-                    err_codes = [
-                        r.get("errCode", "")
-                        for r in check_result.get("data", {}).get(
-                            "batchFileResults", []
-                        )
-                    ]
-                    all_ok = all(c == "0000" for c in err_codes)
-                    logger.info(
-                        f"Yun139 删除任务 {task_id} 完成: status={task_status}, errCodes={err_codes}"
-                    )
-                else:
-                    logger.warning(
-                        f"Yun139 删除任务 {task_id} 未成功: status={task_status}"
-                    )
-        except Exception as e:
-            logger.warning(f"删除 Yun139 临时文件失败: {e}")
+        _run_cleanup("Yun139", _cleanup_yun139_temp, client, file_id)
 
     _cache_set(key, download_url)
     return _make_139_302(download_url)
 
 
 @router.get("/139createGetDownloadUrl/{fileId}/{fileName}")
-async def yun139_create_get_download_url(
+def yun139_create_get_download_url(
     fileId: str,
     fileName: str,
     request: Request,
@@ -518,6 +584,20 @@ def _p123_trash_temp(client, file_id, file_name: str) -> bool:
         f"已跳出回收站清理范围，需手动删除"
     )
     return False
+
+
+def _cleanup_p123_temps(client: Any, trash_ids: list, file_name: str) -> None:
+    """后台逐个删除 123 秒传临时文件（失败重试不再阻塞播放）。"""
+    for trash_id in trash_ids:
+        try:
+            _p123_trash_temp(client, trash_id, file_name)
+        except Exception as e:  # pragma: no cover - _p123_trash_temp 自身已捕获
+            logger.warning(f"删除 123 临时文件异常: FileId={trash_id}, {e}")
+
+
+def _schedule_p123_cleanup(client: Any, trash_ids: list, file_name: str) -> None:
+    if trash_ids:
+        _run_cleanup("123", _cleanup_p123_temps, client, list(trash_ids), file_name)
 
 
 def _p123_download_id_candidates(data: dict) -> list:
@@ -667,8 +747,7 @@ def _p123_handle_redirect(
         f"待删除 id={trash_ids}, Key={data.get('Key')}"
     )
     if not file_id:
-        for trash_id in trash_ids:
-            _p123_trash_temp(client, trash_id, decoded_name)
+        _schedule_p123_cleanup(client, trash_ids, decoded_name)
         return JSONResponse(status_code=500, content={"error": "秒传响应中无 FileId"})
 
     # 未提供 s3keyflag 时从秒传响应中提取
@@ -692,30 +771,26 @@ def _p123_handle_redirect(
     except Exception as e:
         logger.error(f"获取直链异常: {e}", exc_info=True)
         # 取不到直链也要清理，否则临时文件残留在网盘目录中
-        for trash_id in trash_ids:
-            _p123_trash_temp(client, trash_id, decoded_name)
+        _schedule_p123_cleanup(client, trash_ids, decoded_name)
         return JSONResponse(status_code=500, content={"error": f"获取直链异常: {e}"})
 
     if not download_url:
-        for trash_id in trash_ids:
-            _p123_trash_temp(client, trash_id, decoded_name)
+        _schedule_p123_cleanup(client, trash_ids, decoded_name)
         return JSONResponse(status_code=500, content={"error": "获取直链失败"})
 
     logger.info(
         f"123 秒传成功，文件: {decoded_name}, FileID: {file_id}, 直链: {download_url[:100]}..."
     )
 
-    # 删除临时文件（取直链用的 id 与网盘条目 id 可能不同，两个都发一遗）
-    for trash_id in trash_ids:
-        _p123_trash_temp(client, trash_id, decoded_name)
-
-    # 缓存 1 小时 + 302
+    # 删除临时文件放到后台（取直链用的 id 与网盘条目 id 可能不同，两个都发一遗）；
+    # 缓存 1 小时 + 302 立即返回，不等清理/重试。
     _cache_set(key, download_url, 3600)
+    _schedule_p123_cleanup(client, trash_ids, decoded_name)
     return _make_302(download_url, 3600)
 
 
 @router.get("/redirect/{file_size}/{etag}/{file_name}")
-async def p123_get_download_url_no_s3keyflag(
+def p123_get_download_url_no_s3keyflag(
     file_size: int,
     etag: str,
     file_name: str,
@@ -736,7 +811,7 @@ async def p123_get_download_url_no_s3keyflag(
 
 
 @router.get("/redirect/{file_size}/{etag}/{s3keyflag}/{file_name}")
-async def p123_get_download_url(
+def p123_get_download_url(
     file_size: int,
     etag: str,
     s3keyflag: str,

@@ -11,15 +11,16 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..auth import require_admin
 from ..services.state import get_state_manager
 from ...utils.logging_utils import set_file_id, clear_file_id
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 DEFAULT_VALIDATE_CONCURRENCY = 10
 
@@ -48,10 +49,7 @@ def _get_validate_semaphore() -> asyncio.Semaphore:
     """获取识别接口信号量（按配置创建）"""
     global _validate_semaphore, _validate_semaphore_concurrency
     concurrency = _get_validate_concurrency()
-    if (
-        _validate_semaphore is None
-        or _validate_semaphore_concurrency != concurrency
-    ):
+    if _validate_semaphore is None or _validate_semaphore_concurrency != concurrency:
         _validate_semaphore = asyncio.Semaphore(concurrency)
         _validate_semaphore_concurrency = concurrency
         logger.info(f"识别接口并发信号量已创建: {concurrency}")
@@ -63,10 +61,7 @@ def _get_validate_executor() -> ThreadPoolExecutor:
     global _validate_executor, _validate_executor_concurrency
     concurrency = _get_validate_concurrency()
     with _executor_lock:
-        if (
-            _validate_executor is None
-            or _validate_executor_concurrency != concurrency
-        ):
+        if _validate_executor is None or _validate_executor_concurrency != concurrency:
             if _validate_executor is not None:
                 _validate_executor.shutdown(wait=False)
             _validate_executor = ThreadPoolExecutor(
@@ -80,12 +75,14 @@ def _get_validate_executor() -> ThreadPoolExecutor:
 
 class ProcessFileRequest(BaseModel):
     """处理文件请求"""
+
     file_path: str
     force: bool = False  # 是否强制处理（即使已在队列中）
 
 
 class ProcessFileResponse(BaseModel):
     """处理文件响应"""
+
     success: bool
     message: str
     file_path: str
@@ -93,6 +90,7 @@ class ProcessFileResponse(BaseModel):
 
 class ScanDirectoryRequest(BaseModel):
     """扫描目录请求"""
+
     directory: str
     recursive: bool = True
     extensions: Optional[List[str]] = None
@@ -100,6 +98,7 @@ class ScanDirectoryRequest(BaseModel):
 
 class ScanDirectoryResponse(BaseModel):
     """扫描目录响应"""
+
     success: bool
     directory: str
     files: List[str]
@@ -108,11 +107,13 @@ class ScanDirectoryResponse(BaseModel):
 
 class PreviewRequest(BaseModel):
     """预览请求"""
+
     file_path: str
 
 
 class PreviewResponse(BaseModel):
     """预览响应"""
+
     success: bool
     file_path: str
     original_name: str
@@ -124,12 +125,14 @@ class PreviewResponse(BaseModel):
 
 class ValidateRequest(BaseModel):
     """刮削验证请求"""
+
     file_path: str
     media_type: Optional[str] = None
 
 
 class ValidateResponse(BaseModel):
     """刮削验证响应"""
+
     success: bool
     file_path: str
     original_name: str
@@ -150,54 +153,113 @@ class ValidateResponse(BaseModel):
     error: Optional[str] = None
 
 
+# 手动处理只允许这些媒体/字幕扩展名，避免把 config.ini、数据库、源码
+# 等应用文件当成视频上传到网盘。
+_MEDIA_SUFFIXES = {
+    ".mp4",
+    ".mkv",
+    ".avi",
+    ".mov",
+    ".wmv",
+    ".flv",
+    ".f4v",
+    ".webm",
+    ".mpg",
+    ".mpeg",
+    ".m2v",
+    ".m4v",
+    ".ts",
+    ".m2ts",
+    ".mts",
+    ".rm",
+    ".rmvb",
+    ".asf",
+    ".vob",
+    ".3gp",
+    ".ogv",
+    ".iso",
+    ".strm",
+    ".srt",
+    ".ass",
+    ".ssa",
+    ".sub",
+    ".idx",
+    ".sup",
+}
+
+
+def _allowed_media_suffixes(config: dict) -> set:
+    suffixes = set(_MEDIA_SUFFIXES)
+    raw = str(config.get("monitoring", {}).get("supported_extensions", ""))
+    suffixes.update(
+        item.strip().lower() for item in raw.split(",") if item.strip().startswith(".")
+    )
+    return suffixes
+
+
+def _is_media_file(path: Path, config: dict) -> bool:
+    return path.suffix.lower() in _allowed_media_suffixes(config)
+
+
 @router.post("/process", response_model=ProcessFileResponse)
 async def process_file(request: ProcessFileRequest):
     """
     手动处理单个文件
-    
+
     触发指定文件的重命名和上传流程。
-    
+
     Args:
         request: 包含 file_path 和 force 的请求
     """
     try:
         state = get_state_manager()
         handler = state.get_video_handler()
-        
+
         if handler is None:
             raise HTTPException(status_code=503, detail="系统未就绪")
-        
+
+        config = state.get_config() or {}
         file_path = Path(request.file_path)
-        
+
         if not file_path.exists():
-            raise HTTPException(status_code=404, detail=f"文件不存在: {request.file_path}")
-        
+            raise HTTPException(
+                status_code=404, detail=f"文件不存在: {request.file_path}"
+            )
+
         if not file_path.is_file():
-            raise HTTPException(status_code=400, detail=f"不是有效文件: {request.file_path}")
-        
+            raise HTTPException(
+                status_code=400, detail=f"不是有效文件: {request.file_path}"
+            )
+
+        if not _is_media_file(file_path, config):
+            raise HTTPException(
+                status_code=400,
+                detail=f"不支持的文件类型，拒绝处理: {request.file_path}",
+            )
+
         # 检查是否已在队列中
         if not request.force:
             queued_files = state.get_queued_files()
             processing_files = state.get_processing_files()
-            
+
             if str(file_path) in queued_files or str(file_path) in processing_files:
                 return ProcessFileResponse(
                     success=False,
                     message="文件已在处理队列中，如需重新处理请使用 force=true",
                     file_path=request.file_path,
                 )
-        
+
         # 触发处理
         handler.force_process_file(str(file_path))
-        
+
         logger.info(f"已手动触发文件处理: {request.file_path}")
-        
+
         return ProcessFileResponse(
             success=True,
             message=f"已添加到处理队列: {request.file_path}",
             file_path=request.file_path,
         )
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -209,54 +271,59 @@ async def process_file(request: ProcessFileRequest):
 async def scan_directory(request: ScanDirectoryRequest):
     """
     扫描目录查找视频文件
-    
+
     返回目录中的所有视频文件列表。
-    
+
     Args:
         request: 包含 directory, recursive, extensions 的请求
     """
     try:
         directory = Path(request.directory)
-        
+
         if not directory.exists():
-            raise HTTPException(status_code=404, detail=f"目录不存在: {request.directory}")
-        
+            raise HTTPException(
+                status_code=404, detail=f"目录不存在: {request.directory}"
+            )
+
         if not directory.is_dir():
-            raise HTTPException(status_code=400, detail=f"不是有效目录: {request.directory}")
-        
+            raise HTTPException(
+                status_code=400, detail=f"不是有效目录: {request.directory}"
+            )
+
         # 获取支持的视频扩展名
         state = get_state_manager()
         config = state.get_config()
-        
+
         if request.extensions:
-            extensions = [ext.lower() if ext.startswith(".") else f".{ext.lower()}" 
-                         for ext in request.extensions]
+            extensions = [
+                ext.lower() if ext.startswith(".") else f".{ext.lower()}"
+                for ext in request.extensions
+            ]
         else:
             extensions = config.get("monitoring", {}).get(
-                "supported_extensions",
-                [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv"]
+                "supported_extensions", [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".flv"]
             )
-        
+
         # 扫描文件
         video_files = []
-        
+
         if request.recursive:
             for ext in extensions:
                 video_files.extend(directory.rglob(f"*{ext}"))
         else:
             for ext in extensions:
                 video_files.extend(directory.glob(f"*{ext}"))
-        
+
         # 转换为字符串列表（使用 as_posix() 确保 Linux 下正斜杠）
         file_list = [f.as_posix() for f in video_files if f.is_file()]
-        
+
         return ScanDirectoryResponse(
             success=True,
             directory=str(Path(request.directory).as_posix()),
             files=file_list,
             count=len(file_list),
         )
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -268,42 +335,47 @@ async def scan_directory(request: ScanDirectoryRequest):
 async def process_batch_files(file_paths: List[str]):
     """
     批量处理文件
-    
+
     将多个文件添加到处理队列。
-    
+
     Args:
         file_paths: 文件路径列表
     """
     try:
         state = get_state_manager()
         handler = state.get_video_handler()
-        
+
         if handler is None:
             raise HTTPException(status_code=503, detail="系统未就绪")
-        
+
+        config = state.get_config() or {}
         added_count = 0
         skipped_count = 0
         errors = []
-        
+
         queued_files = state.get_queued_files()
         processing_files = state.get_processing_files()
-        
+
         for file_path in file_paths:
             path = Path(file_path)
-            
-            if not path.exists():
-                errors.append(f"{file_path}: 文件不存在")
+
+            if not path.exists() or not path.is_file():
+                errors.append(f"{file_path}: 文件不存在或不是文件")
                 continue
-            
+
+            if not _is_media_file(path, config):
+                errors.append(f"{file_path}: 不支持的文件类型")
+                continue
+
             if str(path) in queued_files or str(path) in processing_files:
                 skipped_count += 1
                 continue
-            
+
             handler.force_process_file(str(path))
             added_count += 1
-        
+
         logger.info(f"批量处理: 添加 {added_count} 个文件，跳过 {skipped_count} 个")
-        
+
         return {
             "success": True,
             "message": f"已添加 {added_count} 个文件到队列",
@@ -311,7 +383,7 @@ async def process_batch_files(file_paths: List[str]):
             "skipped_count": skipped_count,
             "errors": errors if errors else None,
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:
@@ -416,7 +488,9 @@ async def preview_rename(request: PreviewRequest):
             )
 
 
-def _do_validate(raw_path: str, config: dict, media_type: Optional[str] = None) -> ValidateResponse:
+def _do_validate(
+    raw_path: str, config: dict, media_type: Optional[str] = None
+) -> ValidateResponse:
     file_path = Path(raw_path)
 
     original_name = file_path.stem if file_path.suffix else file_path.name
@@ -528,9 +602,9 @@ async def validate_scrape(request: ValidateRequest):
 async def browse_directory(path: str = ""):
     """
     浏览文件系统目录
-    
+
     返回指定目录下的子目录和文件列表，用于文件选择器。
-    
+
     Args:
         path: 目录路径（空字符串表示根目录）
     """
@@ -538,7 +612,10 @@ async def browse_directory(path: str = ""):
         if not path:
             # Windows: 返回驱动器列表
             import string
-            drives = [f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()]
+
+            drives = [
+                f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()
+            ]
             return {
                 "success": True,
                 "path": "",
@@ -546,35 +623,37 @@ async def browse_directory(path: str = ""):
                 "directories": drives,
                 "files": [],
             }
-        
+
         directory = Path(path)
-        
+
         if not directory.exists():
             raise HTTPException(status_code=404, detail=f"目录不存在: {path}")
-        
+
         if not directory.is_dir():
             raise HTTPException(status_code=400, detail=f"不是有效目录: {path}")
-        
+
         # 获取子目录和文件
         directories = []
         files = []
-        
+
         try:
             for item in directory.iterdir():
                 if item.is_dir():
                     directories.append(item.name)
                 elif item.is_file():
-                    files.append({
-                        "name": item.name,
-                        "size": item.stat().st_size,
-                        "extension": item.suffix.lower(),
-                    })
+                    files.append(
+                        {
+                            "name": item.name,
+                            "size": item.stat().st_size,
+                            "extension": item.suffix.lower(),
+                        }
+                    )
         except PermissionError:
             raise HTTPException(status_code=403, detail=f"无权限访问目录: {path}")
-        
+
         # 获取父目录（使用 as_posix() 确保 Linux 下返回正斜杠）
         parent = directory.parent.as_posix() if directory.parent != directory else None
-        
+
         return {
             "success": True,
             "path": directory.as_posix(),
@@ -582,7 +661,7 @@ async def browse_directory(path: str = ""):
             "directories": sorted(directories),
             "files": sorted(files, key=lambda x: x["name"]),
         }
-        
+
     except HTTPException:
         raise
     except Exception as e:

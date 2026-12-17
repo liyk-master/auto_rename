@@ -10,10 +10,11 @@ import json
 import time
 import secrets
 import logging
+import asyncio
 from datetime import datetime
 from typing import Optional, Dict, Any
 
-from fastapi import Request
+from fastapi import HTTPException, Request, WebSocket
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,9 @@ _PWHASH_SALT_LEN = 16
 def hash_password(password: str) -> str:
     """返回 salt$digest （十六进制）"""
     salt = secrets.token_hex(_PWHASH_SALT_LEN)
-    dk = hashlib.pbkdf2_hmac(_PWHASH_ALGO, password.encode(), salt.encode(), _PWHASH_ITER)
+    dk = hashlib.pbkdf2_hmac(
+        _PWHASH_ALGO, password.encode(), salt.encode(), _PWHASH_ITER
+    )
     return f"{salt}${dk.hex()}"
 
 
@@ -38,19 +41,27 @@ def verify_password(password: str, stored: str) -> bool:
     """验证密码是否与存储的 salt$digest 匹配"""
     try:
         salt, digest = stored.split("$", 1)
-        dk = hashlib.pbkdf2_hmac(_PWHASH_ALGO, password.encode(), salt.encode(), _PWHASH_ITER)
+        dk = hashlib.pbkdf2_hmac(
+            _PWHASH_ALGO, password.encode(), salt.encode(), _PWHASH_ITER
+        )
         return hmac.compare_digest(dk.hex(), digest)
     except (ValueError, AttributeError):
         return False
 
-# 不受认证保护的路径前缀
+
+# 不受认证保护的路径前缀（只放真正需要匿名访问的路径）
+# 注意：不能把整个 /api/auth/ 放进来，否则 /api/auth/users 等用户管理接口
+# 会在未认证的情况下暴露，攻击者可自行创建管理员账号。
 PUBLIC_PATHS = [
-    "/api/auth/",
     "/static/",
     "/api/health",
-    "/api/tasks/ws/",
-    "/api/logs/ws/",
 ]
+
+# 需要匿名访问的精确路径（登录、首次运行凭证）
+PUBLIC_EXACT_PATHS = {
+    "/api/auth/login",
+    "/api/auth/first-run-credentials",
+}
 
 # 令牌过期时间（天数）
 TOKEN_EXPIRE_DAYS = 7
@@ -108,10 +119,15 @@ def verify_api_key(api_key: str) -> bool:
     try:
         from ..database.models import AuthApiKey
         from ..database.session import get_session_local
+
         with get_session_local()() as db:
-            stored = db.query(AuthApiKey).filter(
-                AuthApiKey.enabled == True,  # noqa: E712
-            ).all()
+            stored = (
+                db.query(AuthApiKey)
+                .filter(
+                    AuthApiKey.enabled == True,  # noqa: E712
+                )
+                .all()
+            )
             target = hash_api_key(api_key)
             for item in stored:
                 if hmac.compare_digest(item.api_key_hash, target):
@@ -124,11 +140,103 @@ def verify_api_key(api_key: str) -> bool:
 
 
 def is_public_path(path: str) -> bool:
-    """判断路径是否需要认证"""
+    """判断路径是否允许匿名访问"""
+    if path in PUBLIC_EXACT_PATHS:
+        return True
     for prefix in PUBLIC_PATHS:
         if path.startswith(prefix):
             return True
     return False
+
+
+def _is_user_enabled(username: str, require_admin_role: bool = False) -> bool:
+    """确认令牌对应的用户仍存在且启用；可选要求管理员角色。"""
+    if not username:
+        return False
+    try:
+        from ..database.models import AuthUser
+        from ..database.session import get_session_local
+
+        with get_session_local()() as db:
+            user = (
+                db.query(AuthUser)
+                .filter(
+                    AuthUser.username == username,
+                    AuthUser.enabled == True,  # noqa: E712
+                )
+                .first()
+            )
+            if user is None:
+                return False
+            if require_admin_role and user.role != "admin":
+                return False
+            return True
+    except Exception as e:
+        logger.debug(f"校验用户状态失败: {e}")
+        return False
+
+
+async def authenticate_websocket(
+    websocket: WebSocket, require_admin_role: bool = False
+) -> bool:
+    """WebSocket 认证：连接后第一条消息必须是 {type:'auth', token}。"""
+    await websocket.accept()
+    try:
+        message = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+    except Exception:
+        message = None
+
+    token = ""
+    if isinstance(message, dict) and message.get("type") == "auth":
+        token = str(message.get("token") or "")
+    if not token:
+        token = str(
+            websocket.query_params.get("token")
+            or websocket.query_params.get("api_key")
+            or ""
+        )
+
+    if token:
+        payload = verify_token(token)
+        if payload is not None and _is_user_enabled(
+            str(payload.get("username", "")), require_admin_role
+        ):
+            return True
+        if verify_api_key(token):
+            return True
+
+    try:
+        await websocket.close(code=1008)
+    except Exception:
+        pass
+    return False
+
+
+def require_admin(request: Request) -> None:
+    """要求当前请求具备管理员权限（API Key 视为完全信任）。"""
+    if getattr(request.state, "auth_method", "") == "apikey":
+        return
+
+    username = getattr(request.state, "user", "")
+    if not username:
+        raise HTTPException(status_code=401, detail="未授权")
+
+    # 延迟导入，避免 auth.py 与 database 模块之间形成循环依赖
+    from ..database.models import AuthUser
+    from ..database.session import get_session_local
+
+    with get_session_local()() as db:
+        user = (
+            db.query(AuthUser)
+            .filter(
+                AuthUser.username == username, AuthUser.enabled == True
+            )  # noqa: E712
+            .first()
+        )
+        if user is None:
+            raise HTTPException(status_code=401, detail="用户不存在或已被禁用")
+        if user.role != "admin":
+            raise HTTPException(status_code=403, detail="需要管理员权限")
 
 
 async def auth_middleware(request: Request, call_next):
@@ -158,14 +266,14 @@ async def auth_middleware(request: Request, call_next):
     if auth_header.startswith("Bearer "):
         token = auth_header[7:]  # 去掉 "Bearer "
         payload = verify_token(token)
-        if payload is not None:
+        if payload is not None and _is_user_enabled(payload.get("username", "")):
             # 将用户信息存入 request.state
             request.state.user = payload["username"]
             request.state.auth_method = "token"
             return await call_next(request)
 
         # Bearer 令牌无效时，回退尝试当作 API Key
-        if verify_api_key(token):
+        if payload is None and verify_api_key(token):
             request.state.user = "apikey"
             request.state.auth_method = "apikey"
             return await call_next(request)

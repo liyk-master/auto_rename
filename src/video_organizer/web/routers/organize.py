@@ -12,16 +12,17 @@ import threading
 import logging
 from typing import Dict, Optional, Union
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from ..auth import require_admin
 from ..services.state import get_state_manager
 from ...upload.p123_organizer import P123Organizer
 from ...upload.yun139_organizer import Yun139Organizer
 
 logger = logging.getLogger(__name__)
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_admin)])
 
 # 支持的网盘 provider 列表
 PROVIDERS = ["p123", "yun139"]

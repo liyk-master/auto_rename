@@ -6,7 +6,11 @@ from typing import Any, Dict, List, Optional
 
 from ..web.auth import hash_password
 from .models import (
-    ManualRule, ReleaseGroupMapping, LlmProvider, AuthUser, RuntimeConfig,
+    ManualRule,
+    ReleaseGroupMapping,
+    LlmProvider,
+    AuthUser,
+    RuntimeConfig,
 )
 from .session import get_session_local
 
@@ -20,6 +24,13 @@ _first_run_username: str = ""
 def get_first_run_credentials() -> tuple:
     """获取首次运行生成的临时账号密码"""
     return _first_run_username, _first_run_password
+
+
+def clear_first_run_credentials() -> None:
+    """首次登录成功后立即清除内存中的临时密码，避免继续被公开接口读取。"""
+    global _first_run_username, _first_run_password
+    _first_run_username = ""
+    _first_run_password = ""
 
 
 def seed_from_ini(config: Dict[str, Any]) -> bool:
@@ -48,17 +59,25 @@ def seed_from_ini(config: Dict[str, Any]) -> bool:
                             elif isinstance(entry, str):
                                 rule_str = entry.strip()
                             if rule_str:
-                                db.add(ManualRule(rule_text=rule_str, sort_order=idx, created_at=now))
+                                db.add(
+                                    ManualRule(
+                                        rule_text=rule_str,
+                                        sort_order=idx,
+                                        created_at=now,
+                                    )
+                                )
                     else:
                         for key in sorted(rules_config.keys()):
                             if key.startswith("rule") and key[4:].isdigit():
                                 rule_str = str(rules_config[key]).strip()
                                 if rule_str:
-                                    db.add(ManualRule(
-                                        rule_text=rule_str,
-                                        sort_order=int(key[4:]),
-                                        created_at=now,
-                                    ))
+                                    db.add(
+                                        ManualRule(
+                                            rule_text=rule_str,
+                                            sort_order=int(key[4:]),
+                                            created_at=now,
+                                        )
+                                    )
                     logger.info("已从 INI 导入手动规则到数据库")
                     seeded = True
 
@@ -67,11 +86,13 @@ def seed_from_ini(config: Dict[str, Any]) -> bool:
                 rg_config = config.get("release_group_mapping", {})
                 for name, ctype in rg_config.items():
                     if name and ctype:
-                        db.add(ReleaseGroupMapping(
-                            group_name=name.strip(),
-                            content_type=ctype.strip(),
-                            created_at=now,
-                        ))
+                        db.add(
+                            ReleaseGroupMapping(
+                                group_name=name.strip(),
+                                content_type=ctype.strip(),
+                                created_at=now,
+                            )
+                        )
                 if rg_config:
                     logger.info("已从 INI 导入字幕组映射到数据库")
                     seeded = True
@@ -80,17 +101,20 @@ def seed_from_ini(config: Dict[str, Any]) -> bool:
             if db.query(LlmProvider).count() == 0:
                 for section, values in config.items():
                     if section.startswith("llm_provider_"):
-                        db.add(LlmProvider(
-                            name=str(values.get("name", "")),
-                            api_url=str(values.get("api_url", "")),
-                            api_key=str(values.get("api_key", "")),
-                            model=str(values.get("model", "")),
-                            enabled=str(values.get("enabled", "true")).lower() == "true",
-                            weight=int(values.get("weight", 1)),
-                            timeout=int(values.get("timeout", 30)),
-                            max_retries=int(values.get("max_retries", 2)),
-                            created_at=now,
-                        ))
+                        db.add(
+                            LlmProvider(
+                                name=str(values.get("name", "")),
+                                api_url=str(values.get("api_url", "")),
+                                api_key=str(values.get("api_key", "")),
+                                model=str(values.get("model", "")),
+                                enabled=str(values.get("enabled", "true")).lower()
+                                == "true",
+                                weight=int(values.get("weight", 1)),
+                                timeout=int(values.get("timeout", 30)),
+                                max_retries=int(values.get("max_retries", 2)),
+                                created_at=now,
+                            )
+                        )
                 logger.info("已从 INI 导入 LLM Provider 到数据库")
                 seeded = True
 
@@ -99,16 +123,18 @@ def seed_from_ini(config: Dict[str, Any]) -> bool:
                 global _first_run_username, _first_run_password
                 auth_config = config.get("auth", {})
                 chars = string.ascii_letters + string.digits + "!@#$%^&*"
-                raw_pw = ''.join(secrets.choice(chars) for _ in range(12))
+                raw_pw = "".join(secrets.choice(chars) for _ in range(12))
                 _first_run_username = str(auth_config.get("username", "admin"))
                 _first_run_password = raw_pw
-                db.add(AuthUser(
-                    username=_first_run_username,
-                    password_hash=hash_password(raw_pw),
-                    role="admin",
-                    enabled=True,
-                    created_at=now,
-                ))
+                db.add(
+                    AuthUser(
+                        username=_first_run_username,
+                        password_hash=hash_password(raw_pw),
+                        role="admin",
+                        enabled=True,
+                        created_at=now,
+                    )
+                )
                 logger.info("=" * 60)
                 logger.info(f"首次运行，已生成随机密码")
                 logger.info(f"用户名: {_first_run_username}")
@@ -126,11 +152,15 @@ def seed_from_ini(config: Dict[str, Any]) -> bool:
                 proc = config.get("processing", {})
                 items = {
                     "upload_targets": str(proc.get("upload_targets", "")),
-                    "delete_after_upload": str(proc.get("delete_after_upload", "false")),
+                    "delete_after_upload": str(
+                        proc.get("delete_after_upload", "false")
+                    ),
                     "max_upload_workers": str(proc.get("max_upload_workers", "1")),
                 }
                 for k, v in items.items():
-                    db.add(RuntimeConfig(key=k, value=v, description="", updated_at=now))
+                    db.add(
+                        RuntimeConfig(key=k, value=v, description="", updated_at=now)
+                    )
                 logger.info("已从 INI 导入运行时配置到数据库")
                 seeded = True
 
@@ -146,7 +176,12 @@ def get_manual_rule_dicts() -> List[Dict]:
     """获取手动规则（引擎需要的 List[Dict] 格式）"""
     try:
         with get_session_local()() as db:
-            rules = db.query(ManualRule).filter(ManualRule.enabled == True).order_by(ManualRule.sort_order).all()
+            rules = (
+                db.query(ManualRule)
+                .filter(ManualRule.enabled == True)
+                .order_by(ManualRule.sort_order)
+                .all()
+            )
             return [{"rule": r.rule_text, "enabled": r.enabled} for r in rules]
     except Exception:
         return []
@@ -166,7 +201,12 @@ def get_llm_providers() -> List[Dict]:
     """获取所有 LLM Provider"""
     try:
         with get_session_local()() as db:
-            providers = db.query(LlmProvider).filter(LlmProvider.enabled == True).order_by(LlmProvider.weight.desc()).all()
+            providers = (
+                db.query(LlmProvider)
+                .filter(LlmProvider.enabled == True)
+                .order_by(LlmProvider.weight.desc())
+                .all()
+            )
             return [
                 {
                     "name": p.name,

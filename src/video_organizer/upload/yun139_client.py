@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import threading
 from datetime import datetime
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
@@ -125,6 +126,7 @@ class Yun139:
         self.app_mode = app_mode
         self.account = ""
         self.session = requests.Session()
+        self._token_lock = threading.RLock()
         self._virtual_device_id = self._get_virtual_device_id()
         self._parse_authorization()
     
@@ -165,8 +167,14 @@ class Yun139:
         return device_id
     
     def _ensure_valid_token(self) -> None:
-        """请求前检查token，提前10分钟自动刷新"""
-        if self._token_expires_at and time.time() > self._token_expires_at - 600:
+        """请求前检查token，提前10分钟自动刷新（多线程下只刷新一次）"""
+        if not (self._token_expires_at and time.time() > self._token_expires_at - 600):
+            return
+        with self._token_lock:
+            if not (
+                self._token_expires_at and time.time() > self._token_expires_at - 600
+            ):
+                return
             try:
                 self.refresh_token()
             except Exception as e:
@@ -408,7 +416,11 @@ class Yun139:
     # ==================== 刷新令牌 ====================
     
     def refresh_token(self) -> bool:
-        """刷新认证令牌"""
+        """刷新认证令牌（加锁，避免线程池并发请求重复刷新）"""
+        with self._token_lock:
+            return self._refresh_token_locked()
+
+    def _refresh_token_locked(self) -> bool:
         try:
             decoded = base64.b64decode(self.authorization).decode('utf-8')
             parts = decoded.split(':')
