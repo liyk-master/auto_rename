@@ -25,6 +25,16 @@ from ..core.subtitle_handler import plan_subtitle_uploads
 _logger = logging.getLogger(__name__)
 
 
+def _record_139_stat(file_size: int, is_rapid: bool) -> None:
+    """记录每日 139 真实上传量 / 秒传量到持久化账本"""
+    try:
+        from ..core.rss_picker.engine import record_139_upload_stat
+        record_139_upload_stat(file_size, is_rapid=is_rapid)
+    except Exception as _stat_err:
+        _logger.debug(f"记录 139 上传统计失败: {_stat_err}")
+
+
+
 def _report_upload_progress(
     file_path: str,
     filename: str,
@@ -1206,16 +1216,37 @@ class Yun139Uploader:
         file_name = self.client.sanitize_filename(raw_name)
         file_size = os.path.getsize(file_path)
 
+        # 优先复用 RSS 探测池已计算并落库的 SHA256（严格校验 file_size 与 mtime_ns 一致）
+        content_hash = ""
+        try:
+            import sqlite3
+            rp_db = Path("/app/data/rss_picker/rss_picker.db")
+            if not rp_db.is_file():
+                rp_db = Path("data/rss_picker/rss_picker.db")
+            if rp_db.is_file():
+                st = os.stat(file_path)
+                with sqlite3.connect(str(rp_db), timeout=5) as _rp_con:
+                    _row = _rp_con.execute(
+                        "SELECT sha256 FROM file_hashes WHERE file_path=? AND file_size=? AND mtime_ns=?",
+                        (str(file_path), st.st_size, st.st_mtime_ns),
+                    ).fetchone()
+                if _row and _row[0] and len(str(_row[0])) == 64:
+                    content_hash = str(_row[0])
+                    print(f"\n⚡ 复用已缓存的 SHA256: {content_hash[:32]}...")
+        except Exception:
+            content_hash = ""
+
         # 计算 SHA256（带进度条）
-        print(f"\n🔢 计算 SHA256 哈希值...")
-        sha256_hash = hashlib.sha256()
-        with open(file_path, 'rb') as f:
-            with tqdm(total=file_size, unit='B', unit_scale=True, desc="SHA256", ncols=80) as pbar:
-                for chunk in iter(lambda: f.read(1024 * 1024), b''):  # 1MB chunks
-                    sha256_hash.update(chunk)
-                    pbar.update(len(chunk))
-        content_hash = sha256_hash.hexdigest()
-        print(f"   SHA256: {content_hash[:32]}...")
+        if not content_hash:
+            print(f"\n🔢 计算 SHA256 哈希值...")
+            sha256_hash = hashlib.sha256()
+            with open(file_path, 'rb') as f:
+                with tqdm(total=file_size, unit='B', unit_scale=True, desc="SHA256", ncols=80) as pbar:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b''):  # 1MB chunks
+                        sha256_hash.update(chunk)
+                        pbar.update(len(chunk))
+            content_hash = sha256_hash.hexdigest()
+            print(f"   SHA256: {content_hash[:32]}...")
 
         # 计算分片信息
         part_size = self.client._get_part_size(file_size)
@@ -1297,6 +1328,7 @@ class Yun139Uploader:
             if upload_data.get('rapidUpload', False):
                 print(f"✓ 秒传成功")
                 self._clear_upload_state(file_path)
+                _record_139_stat(file_size, is_rapid=True)
                 return {
                     "file_id": upload_data.get('fileId', ''),
                     "name": upload_data.get('fileName', file_name),
@@ -1460,6 +1492,7 @@ class Yun139Uploader:
 
         # 上传完成，清除断点续传状态文件
         self._clear_upload_state(file_path)
+        _record_139_stat(file_size, is_rapid=False)
 
         print(f"上传完成: {file_name}")
 

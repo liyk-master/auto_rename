@@ -338,3 +338,89 @@ async function runRecycleCleanViaApi(provider, dryRun) {
         body: JSON.stringify({ dry_run: dryRun })
     });
 }
+
+
+// ===== RSS 订阅池 API =====
+
+async function loadRssPickerStatusFromApi() {
+    return await apiRequest('/rss-picker/status');
+}
+
+async function loadRssPickerPoolFromApi() {
+    return await apiRequest('/rss-picker/pool');
+}
+
+async function loadRssPickerCandidatesFromApi(verdict = '', search = '', page = 1, pageSize = 25) {
+    const params = new URLSearchParams({ page, page_size: pageSize });
+    if (verdict) params.set('verdict', verdict);
+    if (search) params.set('search', search);
+    return await apiRequest(`/rss-picker/candidates?${params.toString()}`);
+}
+
+async function runRssPickerNowViaApi() {
+    return await apiRequest('/rss-picker/run', { method: 'POST' });
+}
+
+async function rssPickerActionViaApi(qbHash, action) {
+    return await apiRequest(`/rss-picker/action/${encodeURIComponent(qbHash)}`, {
+        method: 'POST',
+        body: JSON.stringify({ action })
+    });
+}
+
+async function saveRssPickerConfigViaApi(payload) {
+    return await apiRequest('/rss-picker/config', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+    });
+}
+
+// ===== 影视订阅 API =====
+
+async function searchTmdbForSubApi(query) {
+    return await apiRequest(`/subscriptions/search-tmdb?query=${encodeURIComponent(query)}`);
+}
+
+async function getTmdbDetailForSubApi(mediaType, tmdbId) {
+    return await apiRequest(`/subscriptions/tmdb-detail/${encodeURIComponent(mediaType)}/${encodeURIComponent(tmdbId)}`);
+}
+
+async function searchSitePreviewForSubApi(query) {
+    return await apiRequest(`/subscriptions/search-site?query=${encodeURIComponent(query)}`);
+}
+
+async function listSubscriptionsApi() {
+    return await apiRequest('/subscriptions');
+}
+
+async function createSubscriptionApi(payload) {
+    return await apiRequest('/subscriptions', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+    });
+}
+
+async function updateSubscriptionApi(subId, payload) {
+    return await apiRequest(`/subscriptions/${encodeURIComponent(subId)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+    });
+}
+
+async function deleteSubscriptionApi(subId) {
+    return await apiRequest(`/subscriptions/${encodeURIComponent(subId)}`, {
+        method: 'DELETE'
+    });
+}
+
+async function getSubscriptionHitsApi(subId) {
+    return await apiRequest(`/subscriptions/${encodeURIComponent(subId)}/hits`);
+}
+
+async function searchAllSubscriptionsApi() {
+    return await apiRequest('/subscriptions/search-all', { method: 'POST' });
+}
+
+async function searchOneSubscriptionApi(subId) {
+    return await apiRequest(`/subscriptions/${encodeURIComponent(subId)}/search`, { method: 'POST' });
+}

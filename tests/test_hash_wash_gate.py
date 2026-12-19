@@ -119,3 +119,26 @@ class TestHashWasherCleanup:
         assert unrelated.exists()
         assert source.exists()
 
+
+class TestPickerWashTagOverride:
+    def test_picker_wash_forces_wash_despite_whitelist_miss(self):
+        h = _handler(only_languages="zh")
+        ok, _ = h._hash_wash_allowed(
+            {"original_language": "en", "media_type": "tv"},
+            "tv",
+            "Foreign",
+            "/x/a.mkv",
+            picker_tags={"picker", "picker-wash"},
+        )
+        assert ok
+
+    def test_picker_nowash_forces_skip_despite_whitelist_hit(self):
+        h = _handler(only_languages="zh")
+        ok, reason = h._hash_wash_allowed(
+            {"original_language": "zh", "media_type": "tv"},
+            "tv",
+            "国产剧",
+            "/x/a.mkv",
+            picker_tags={"picker", "picker-nowash"},
+        )
+        assert not ok and "picker-nowash" in reason

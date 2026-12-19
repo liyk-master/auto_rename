@@ -7,6 +7,7 @@ import subprocess
 import requests
 import threading
 import logging
+import re
 from datetime import datetime
 from queue import Queue, Empty
 from pathlib import Path
@@ -137,6 +138,7 @@ class VideoFileHandler:
         self.output_dir = output_dir
         self.supported_extensions = supported_extensions
         self.path_mappings = path_mappings or {}
+        self.config = config or {}
 
         # 初始化处理配置
         self.processing_config = processing_config or {}
@@ -381,6 +383,12 @@ class VideoFileHandler:
         except Exception as e:
             log_exception(self.logger, "初始化字幕处理器失败")
             self.subtitle_handler = None
+
+        # 上传前逐集查重守卫：同集已有同级/更优版本 → 跳过上传（默认关闭）
+        _proc_cfg = (config or {}).get("processing") or {}
+        self.resolution_dedup = str(_proc_cfg.get("resolution_dedup", "")).strip().lower() in (
+            "1", "true", "yes", "on"
+        ) or _proc_cfg.get("resolution_dedup") is True
 
         # 初始化洗码器（改动文件哈希以绕过网盘秒传/去重，默认关闭）
         hash_wash_config = (config or {}).get("hash_wash") or {}
@@ -1285,6 +1293,136 @@ class VideoFileHandler:
             console_log(f"✗ [线程#{worker_id}] 文件已上传完成，跳过: {file_path}")
             return
 
+        # 检查是否命中订阅直传/洗码标签
+        _sub_tags = set(self._get_picker_tags_for_file(file_path))
+        _bypass_emya_dedup = "picker-bypass-emya" in _sub_tags
+
+        # 上传前逐集/逐片查重守卫：整季包只上传库里真正缺失或明确升级的那几集，
+        # 对 Emya 已有同级、更高画质或高码 Original 版单集自动跳过上传并标记该文件已完结。
+        if (not _bypass_emya_dedup) and self.resolution_dedup and tmdb_id and self.emya_db_config.get("host"):
+            try:
+                import pymysql
+                import urllib.parse as _uparse
+                from ..rss_picker.engine import extract_quality_profile, emya_beats_or_equals
+
+                _conn = pymysql.connect(
+                    host=self.emya_db_config.get("host", "localhost"),
+                    port=int(self.emya_db_config.get("port", 3306)),
+                    user=self.emya_db_config.get("user", "root"),
+                    password=self.emya_db_config.get("password", ""),
+                    database=self.emya_db_config.get("database", "emya"),
+                    charset="utf8mb4",
+                    connect_timeout=5,
+                )
+                try:
+                    _cur = _conn.cursor()
+                    _m_ep = re.search(r"(?i)S(\d{1,2})E(\d{1,4})", str(season_episode or ""))
+                    _vtype = "tv" if str((metadata or {}).get("media_type") or media_type) == "tv" else "movie"
+                    if _m_ep and _vtype == "tv":
+                        _sql = (
+                            "SELECT vm.name, vm.file_size, vm.file_resolution, vm.file_matadata, vm.path_url "
+                            "FROM video_list vl "
+                            "STRAIGHT_JOIN video_season vs ON vs.video_list_id = vl.id "
+                            "STRAIGHT_JOIN video_episode ve ON ve.video_season_id = vs.id "
+                            "STRAIGHT_JOIN video_media vm ON vm.video_episode_id = ve.id "
+                            "WHERE vl.video_type = 'tv' AND vl.tmdb_id = %s AND vs.season_number = %s "
+                            "AND ve.episode_number = %s AND vm.deleted_at IS NULL "
+                            "AND ve.deleted_at IS NULL AND vl.deleted_at IS NULL"
+                        )
+                        _cur.execute(_sql, (str(tmdb_id), int(_m_ep.group(1)), int(_m_ep.group(2))))
+                    else:
+                        _sql = (
+                            "SELECT vm.name, vm.file_size, vm.file_resolution, vm.file_matadata, vm.path_url "
+                            "FROM video_list vl "
+                            "STRAIGHT_JOIN video_media vm ON vm.video_list_id = vl.id "
+                            "WHERE vl.video_type = %s AND vl.tmdb_id = %s AND vm.deleted_at IS NULL "
+                            "AND vl.deleted_at IS NULL AND vm.video_episode_id IS NULL"
+                        )
+                        _cur.execute(_sql, (_vtype, str(tmdb_id)))
+                    _db_rows = _cur.fetchall()
+                finally:
+                    _conn.close()
+
+                if _db_rows:
+                    _cand_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
+                    _orig_lang = str((metadata or {}).get("original_language") or "").lower()
+                    _orig_cnty = [str(c).upper() for c in ((metadata or {}).get("origin_country") or [])]
+                    _mclass = (
+                        "domestic_tv"
+                        if (str((metadata or {}).get("media_type") or media_type) == "tv" and (_orig_lang in ("zh", "cn") or any(c in ("CN", "HK", "TW") for c in _orig_cnty)))
+                        else "foreign"
+                    )
+                    _dom_pref = str(((getattr(self, "config", None) or {}).get("rss_picker") or {}).get("domestic_prefer", "best") or "best").lower()
+                    _cand_prof = extract_quality_profile(
+                        label=f"{os.path.basename(file_path)} {season_episode or ''}",
+                        size_bytes=_cand_size,
+                        media_class=_mclass,
+                        domestic_prefer=_dom_pref,
+                    )
+                    _m_cur = re.search(r"(?i)(\d{3,4})p", file_path)
+                    _cur_res = _m_cur.group(1).lower() if _m_cur else ("2160" if re.search(r"(?i)\b(4k|uhd)\b", file_path) else None)
+
+                    _skip_detail = ""
+                    for _r_name, _r_size, _r_res, _r_meta, _r_url in _db_rows:
+                        _url_tail = ""
+                        if _r_url:
+                            try:
+                                _url_tail = _uparse.unquote(str(_r_url).split("?", 1)[0].rsplit("/", 1)[-1])
+                            except Exception:
+                                pass
+                        _lbl = " ".join(str(x) for x in (_r_name or "", _r_res or "", _url_tail) if x)
+                        _meta_obj = None
+                        if isinstance(_r_meta, str):
+                            try:
+                                _meta_obj = json.loads(_r_meta)
+                            except Exception:
+                                _meta_obj = None
+                        elif isinstance(_r_meta, dict):
+                            _meta_obj = _r_meta
+                        _e_prof = extract_quality_profile(
+                            label=_lbl,
+                            size_bytes=int(_r_size or 0),
+                            media_class=_mclass,
+                            domestic_prefer=_dom_pref,
+                            meta=_meta_obj,
+                        )
+                        _same_res = False
+                        if _cur_res:
+                            _mr = re.search(r"(?i)(\d{3,4})p", str(_r_name or ""))
+                            _er = _mr.group(1).lower() if _mr else ("2160" if re.search(r"(?i)\b(4k|uhd)\b", str(_r_name or "")) else None)
+                            if _er == _cur_res:
+                                _same_res = True
+                        if _same_res or emya_beats_or_equals(_e_prof, _cand_prof, is_pack=False):
+                            _sz_gb = (int(_r_size or 0) / (1024 ** 3))
+                            _skip_detail = f"{_e_prof[2]} {_sz_gb:.2f}G" if _e_prof[0][0] > 0 else f"Original {_sz_gb:.2f}G"
+                            break
+
+                    if _skip_detail:
+                        if self._is_rss_pool_path(file_path):
+                            console_log(
+                                f"⚠️ [线程#{worker_id}] 单集查重跳过: {title} {season_episode or ''} "
+                                f"Emya已有更优/同级版 ({_skip_detail})，跳过上传并清理 rss_pool 任务: {os.path.basename(file_path)[:50]}"
+                            )
+                            self.logger.info(
+                                f"[单集查重-池清理] {title} {season_episode or ''} Emya已有 ({_skip_detail})，跳过上传并清理 rss_pool 任务: {file_path}"
+                            )
+                            self._uploaded_files.add(file_path)
+                            self._cleanup_uploaded_download(file_path, worker_id)
+                        else:
+                            console_log(
+                                f"⚠️ [线程#{worker_id}] 单集查重跳过: {title} {season_episode or ''} "
+                                f"Emya已有更优/同级版 ({_skip_detail})，跳过上传并保留原文件与下载任务: {os.path.basename(file_path)[:50]}"
+                            )
+                            self.logger.info(
+                                f"[单集查重-防误删保留] {title} {season_episode or ''} Emya已有 ({_skip_detail})，跳过上传且保留原文件与 qB 任务: {file_path}"
+                            )
+                            self._uploaded_files.add(file_path)
+                        record_task(file_path, "completed", end_time=datetime.now())
+                        return
+            except Exception as _e:
+                self.logger.warning(f"[单集查重] 查询异常（放行）: {_e}")
+
+
         # 添加到上传中集合
         self._uploading_files.add(file_path)
 
@@ -1304,10 +1442,10 @@ class VideoFileHandler:
         wash_result = None
         upload_path = file_path
         wash_allowed, _wash_skip_reason = self._hash_wash_allowed(
-            metadata, media_type, title, file_path
+            metadata, media_type, title, file_path, picker_tags=_sub_tags
         )
         if not wash_allowed:
-            console_log(f"🔀 [线程#{worker_id}] 洗码跳过: {_wash_skip_reason}")
+            console_log(f"🔀 [线程#{worker_id}] 洗码跳过: {_wash_skip_reason or '订阅标签'}")
         if wash_allowed and getattr(self, "hash_washer", None) is not None:
             wash_result = self.hash_washer.wash(file_path)
             upload_path = wash_result.upload_path
@@ -1741,32 +1879,7 @@ class VideoFileHandler:
                         self.logger.error(f"emya 入库异常: {e}")
 
                 # 如果配置了上传后删除文件，执行删除操作
-                deleted = False
-                if self.delete_after_upload:
-                    try:
-                        # 尝试从下载器中删除任务
-                        #   每次调用都会标记当前文件已上传完成
-                        #   qB 会在种子内所有视频都上传完后自动 deleteFiles=true
-                        task_removed = self._cleanup_download_task(file_path)
-
-                        if task_removed:
-                            deleted = True
-                            print(f"✅ [线程#{worker_id}] 下载任务已从下载器中删除")
-                            self.logger.info(f"下载任务已从下载器中删除: {file_path}")
-
-                            # 兜底：某些下载器（如 aria2）只删任务记录不删文件
-                            if os.path.exists(file_path):
-                                console_log(
-                                    f"📁 [线程#{worker_id}] 文件仍存在，执行兜底删除"
-                                )
-                                self._delete_file_with_background_retry(file_path)
-                        else:
-                            self.logger.info(
-                                f"[线程#{worker_id}] 下载器中仍有未完成的任务，文件暂不删除"
-                            )
-                    except Exception as e:
-                        console_log(f"❌ [线程#{worker_id}] 删除任务失败: {e}")
-                        self.logger.error(f"删除任务失败: {file_path}, 错误: {e}")
+                deleted = self._cleanup_uploaded_download(file_path, worker_id)
 
                 # 更新日志
                 log_success(
@@ -1983,13 +2096,19 @@ class VideoFileHandler:
         print(f"DEBUG: 未找到匹配的映射路径")
         return file_path
 
-    def _hash_wash_allowed(self, metadata, media_type, title, file_path):
+    def _hash_wash_allowed(self, metadata, media_type, title, file_path, picker_tags=None):
         """洗码白名单门控：语言/媒体类型白名单 + 排除类型（动漫等）。
 
         三项过滤配置（[hash_wash] only_languages / only_media_types /
         exclude_genres）默认均为空 = 不限制、保持原有行为；任一项非空即生效。
+        影视订阅标签 picker-wash / picker-nowash 可覆盖白名单结论。
         返回 (是否允许洗码, 跳过原因)。
         """
+        _tags = set(picker_tags or [])
+        if "picker-wash" in _tags:
+            return True, ""
+        if "picker-nowash" in _tags:
+            return False, "订阅标签 picker-nowash"
         lang_whitelist = str(getattr(self, "hash_wash_only_languages", "") or "").strip()
         type_whitelist = str(getattr(self, "hash_wash_only_media_types", "") or "").strip()
         exclude_genres_str = str(getattr(self, "hash_wash_exclude_genres", "") or "").strip()
@@ -2036,6 +2155,65 @@ class VideoFileHandler:
             else f"语言={_lang or '未知'} 类型={_mtype or '未知'} 不在白名单"
         )
         return False, reason
+
+    def _get_picker_tags_for_file(self, file_path: str) -> List[str]:
+        """获取文件所属 qBittorrent 种子的 picker 标签（用于订阅直传与洗码控制）。"""
+        if not file_path:
+            return []
+        dec_path = decode_file_path(file_path)
+        for key in (file_path, dec_path):
+            dl = getattr(self, "_file_downloader_map", {}).get(key)
+            if dl is not None:
+                tmap = getattr(dl, "_file_tags_map", None)
+                if isinstance(tmap, dict):
+                    tags = tmap.get(file_path) or tmap.get(dec_path)
+                    if tags:
+                        return list(tags)
+        return []
+
+    def _is_rss_pool_path(self, file_path: str) -> bool:
+        """判断文件是否位于 rss_picker 临时缓冲池目录中。"""
+        if not file_path:
+            return False
+        rss_cfg = (getattr(self, "config", None) or {}).get("rss_picker") or {}
+        raw_save = str(rss_cfg.get("save_path") or "/downloads/rss_pool").strip() or "/downloads/rss_pool"
+        raw_norm = raw_save.replace("\\", "/").rstrip("/")
+        pool_prefixes = [raw_norm, "/downloads/rss_pool", "/qb-downloads/rss_pool"]
+        for dl_p, local_p in (getattr(self, "path_mappings", None) or {}).items():
+            dl_norm = str(dl_p or "").replace("\\", "/").rstrip("/")
+            loc_norm = str(local_p or "").replace("\\", "/").rstrip("/")
+            if dl_norm and raw_norm.startswith(dl_norm) and (len(raw_norm) == len(dl_norm) or raw_norm[len(dl_norm)] == "/"):
+                pool_prefixes.append(f"{loc_norm}{raw_norm[len(dl_norm):]}")
+        norm_bases = {p.lower() for p in pool_prefixes if p}
+        fp_low = str(file_path).replace("\\", "/").lower()
+        dec_low = decode_file_path(str(file_path)).replace("\\", "/").lower()
+        for fp in (fp_low, dec_low):
+            for base in norm_bases:
+                if fp == base or fp.startswith(base + "/"):
+                    return True
+        return False
+
+    def _cleanup_uploaded_download(self, file_path: str, worker_id: int = 0) -> bool:
+        """登记单文件已完结并在全部视频完结后删除任务与源文件。"""
+        if not self.delete_after_upload:
+            return False
+        try:
+            task_removed = self._cleanup_download_task(file_path)
+            if task_removed:
+                print(f"✅ [线程#{worker_id}] 下载任务已从下载器中删除")
+                self.logger.info(f"下载任务已从下载器中删除: {file_path}")
+                if os.path.exists(file_path):
+                    console_log(f"📁 [线程#{worker_id}] 文件仍存在，执行兜底删除")
+                    self._delete_file_with_background_retry(file_path)
+                return True
+            self.logger.info(
+                f"[线程#{worker_id}] 下载器中仍有未完成的任务，文件暂不删除"
+            )
+            return False
+        except Exception as e:
+            console_log(f"❌ [线程#{worker_id}] 删除任务失败: {e}")
+            self.logger.error(f"删除任务失败: {file_path}, 错误: {e}")
+            return False
 
     def _cleanup_download_task(self, file_path) -> bool:
         """
@@ -2361,11 +2539,27 @@ class VideoFileHandler:
                 "}; "
                 "exit 1"
             )
-            subprocess.Popen(
-                ["powershell", "-NoProfile", "-Command", ps_script],
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            self.logger.info(f"已启动 PowerShell 后台重试删除文件: {file_path}")
+            if sys.platform == "win32":
+                subprocess.Popen(
+                    ["powershell", "-NoProfile", "-Command", ps_script],
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                self.logger.info(f"已启动 PowerShell 后台重试删除文件: {file_path}")
+            else:
+                sh_script = (
+                    f"for i in $(seq 1 {max_retries}); do "
+                    f'[ ! -f "{file_path}" ] && exit 0; '
+                    f'rm -f "{file_path}" 2>/dev/null && exit 0; '
+                    f"sleep {retry_interval}; "
+                    "done; exit 1"
+                )
+                subprocess.Popen(
+                    ["sh", "-c", sh_script],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                self.logger.info(f"已启动 sh 后台重试删除文件: {file_path}")
             return True
         except Exception as e:
             self.logger.warning(f"启动 PowerShell 后台重试失败: {e}")

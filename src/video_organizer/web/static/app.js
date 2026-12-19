@@ -18,7 +18,19 @@ const state = {
     organizeProvider: 'p123',
     organizePollTimer: null,
     organizeIdsByProvider: {},
-    recycleBusy: {}
+    recycleBusy: {},
+    rssSubTab: 'pool',
+    rssCandPage: 1,
+    rssCandPageSize: 25,
+    rssCandVerdict: '',
+    rssCandSearch: '',
+    rssStatus: null,
+    rssPoolItems: [],
+    rssPoolStage: '',
+    rssPoolSearch: '',
+    subItems: [],
+    subFilterState: '',
+    subSearch: ''
 };
 
 const el = {};
@@ -156,6 +168,46 @@ function cacheElements() {
     el.recycleScheduleText = document.getElementById('recycleScheduleText');
     el.recycleTableBody = document.getElementById('recycleTableBody');
     el.recycleLastResult = document.getElementById('recycleLastResult');
+    el.rssStatusBadge = document.getElementById('rssStatusBadge');
+    el.rssConfigBtn = document.getElementById('rssConfigBtn');
+    el.rssRefreshBtn = document.getElementById('rssRefreshBtn');
+    el.rssRunNowBtn = document.getElementById('rssRunNowBtn');
+    el.rssSubtitleLine = document.getElementById('rssSubtitleLine');
+    el.rssMeterTitle = document.getElementById('rssMeterTitle');
+    el.rssPoolTab = document.getElementById('rssPoolTab');
+    el.rssStatPool = document.getElementById('rss-stat-pool');
+    el.rssStatComparing = document.getElementById('rss-stat-comparing');
+    el.rssStatRapid = document.getElementById('rss-stat-rapid');
+    el.rssStatLocked = document.getElementById('rss-stat-locked');
+    el.rssStatUpload = document.getElementById('rss-stat-upload');
+    el.rssStrategyLine = document.getElementById('rssStrategyLine');
+    el.rssPoolProgressBar = document.getElementById('rssPoolProgressBar');
+    el.rssLastRunLine = document.getElementById('rssLastRunLine');
+    el.rssUploadHistoryLine = document.getElementById('rssUploadHistoryLine');
+    el.rssSubTabs = document.querySelectorAll('#rssSubTabs .tab');
+    el.rssPoolCard = document.getElementById('rssPoolCard');
+    el.rssCandidatesCard = document.getElementById('rssCandidatesCard');
+    el.rssPoolCountText = document.getElementById('rssPoolCountText');
+    el.rssPoolTableBody = document.getElementById('rssPoolTableBody');
+    el.rssPoolStageFilter = document.getElementById('rssPoolStageFilter');
+    el.rssPoolSearchInput = document.getElementById('rssPoolSearchInput');
+    el.rssCandVerdictFilter = document.getElementById('rssCandVerdictFilter');
+    el.rssCandSearchInput = document.getElementById('rssCandSearchInput');
+    el.rssCandSearchBtn = document.getElementById('rssCandSearchBtn');
+    el.rssCandTableBody = document.getElementById('rssCandTableBody');
+    el.rssCandPageInfo = document.getElementById('rssCandPageInfo');
+    el.rssCandPrevBtn = document.getElementById('rssCandPrevBtn');
+    el.rssCandNextBtn = document.getElementById('rssCandNextBtn');
+    el.subRefreshBtn = document.getElementById('subRefreshBtn');
+    el.subSearchAllBtn = document.getElementById('subSearchAllBtn');
+    el.subAddBtn = document.getElementById('subAddBtn');
+    el.subStatTotal = document.getElementById('sub-stat-total');
+    el.subStatRunning = document.getElementById('sub-stat-running');
+    el.subStatCompleted = document.getElementById('sub-stat-completed');
+    el.subStatHits = document.getElementById('sub-stat-hits');
+    el.subFilterTabs = document.querySelectorAll('#subFilterTabs .tab');
+    el.subSearchInput = document.getElementById('subSearchInput');
+    el.subGridContainer = document.getElementById('subGridContainer');
 }
 
 function bindEvents() {
@@ -196,6 +248,60 @@ function bindEvents() {
     el.organizeStartBtn.addEventListener('click', () => runOrganize(false));
     el.organizeCancelBtn.addEventListener('click', cancelOrganize);
     if (el.recycleRefreshBtn) el.recycleRefreshBtn.addEventListener('click', loadRecycleStatus);
+    if (el.rssRefreshBtn) el.rssRefreshBtn.addEventListener('click', loadRssPickerAll);
+    if (el.rssPoolStageFilter) el.rssPoolStageFilter.addEventListener('change', () => { state.rssPoolStage = el.rssPoolStageFilter.value; renderRssPoolTable(); });
+    if (el.rssPoolSearchInput) el.rssPoolSearchInput.addEventListener('input', () => { state.rssPoolSearch = el.rssPoolSearchInput.value.trim().toLowerCase(); renderRssPoolTable(); });
+    if (el.rssRunNowBtn) el.rssRunNowBtn.addEventListener('click', runRssPickerNow);
+    if (el.rssConfigBtn) el.rssConfigBtn.addEventListener('click', showRssConfigModal);
+    if (el.rssSubTabs) el.rssSubTabs.forEach(tab => {
+        tab.addEventListener('click', () => switchRssSubTab(tab.dataset.tab));
+    });
+    if (el.rssCandVerdictFilter) el.rssCandVerdictFilter.addEventListener('change', () => {
+        state.rssCandVerdict = el.rssCandVerdictFilter.value;
+        state.rssCandPage = 1;
+        loadRssCandidates();
+    });
+    if (el.rssCandSearchBtn) el.rssCandSearchBtn.addEventListener('click', () => {
+        state.rssCandSearch = (el.rssCandSearchInput?.value || '').trim();
+        state.rssCandPage = 1;
+        loadRssCandidates();
+    });
+    if (el.rssCandSearchInput) el.rssCandSearchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+            state.rssCandSearch = el.rssCandSearchInput.value.trim();
+            state.rssCandPage = 1;
+            loadRssCandidates();
+        }
+    });
+    if (el.rssCandPrevBtn) el.rssCandPrevBtn.addEventListener('click', () => {
+        if (state.rssCandPage > 1) { state.rssCandPage--; loadRssCandidates(); }
+    });
+    if (el.rssCandNextBtn) el.rssCandNextBtn.addEventListener('click', () => {
+        state.rssCandPage++; loadRssCandidates();
+    });
+    if (el.subRefreshBtn) el.subRefreshBtn.addEventListener('click', loadSubscriptions);
+    if (el.subSearchAllBtn) el.subSearchAllBtn.addEventListener('click', searchAllSubscriptionsNow);
+    if (el.subAddBtn) el.subAddBtn.addEventListener('click', showAddSubscriptionModal);
+    if (el.subFilterTabs) el.subFilterTabs.forEach(tab => tab.addEventListener('click', () => switchSubFilter(tab.dataset.state || '')));
+    if (el.subSearchInput) el.subSearchInput.addEventListener('input', () => { state.subSearch = el.subSearchInput.value.trim(); renderSubscriptionsGrid(); });
+    if (el.subGridContainer) el.subGridContainer.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-sub-action]');
+        if (!btn || btn.disabled) return;
+        const sid = btn.dataset.id;
+        const act = btn.dataset.subAction;
+        if (act === 'search') searchOneSubscriptionNow(sid);
+        else if (act === 'hits') showSubscriptionHitsModal(sid);
+        else if (act === 'edit') showEditSubscriptionModal(sid);
+        else if (act === 'toggle') toggleSubscriptionState(sid);
+        else if (act === 'delete') confirmDeleteSubscription(sid);
+    });
+    if (el.rssPoolTableBody) el.rssPoolTableBody.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-rss-action]');
+        if (!btn || btn.disabled) return;
+        const hash = btn.dataset.hash;
+        const action = btn.dataset.rssAction;
+        handleRssPoolAction(hash, action);
+    });
     if (el.recycleTableBody) el.recycleTableBody.addEventListener('click', (e) => {
         const btn = e.target.closest('button[data-action]');
         if (!btn || btn.disabled) return;
@@ -278,6 +384,8 @@ function startAutoRefresh() {
             loadStatus();
         }
         if (document.querySelector('#page-tasks.active')) loadTasks();
+        if (document.querySelector('#page-rss_picker.active')) { loadRssPickerStatus(); if (state.rssSubTab === 'pool') loadRssPool(); }
+        if (document.querySelector('#page-subscriptions.active')) { loadSubscriptions(); }
         if (!dashboardState.isConnected) {
             if (document.querySelector('#page-dashboard.active')) updateRecentActivity();
         }
@@ -299,6 +407,8 @@ function switchPage(pageName) {
     if (pageName === 'downloaders') loadDownloaderConfigs();
     if (pageName === 'users') { loadUsers(); loadApiKeys(); }
     if (pageName === 'organize') { loadOrganizeStatus(); loadRecycleStatus(); }
+    if (pageName === 'rss_picker') { loadRssPickerAll(); }
+    if (pageName === 'subscriptions') { loadSubscriptions(); }
 }
 
 function switchTaskTab(tabName) {
@@ -619,6 +729,7 @@ function getSectionLabel(section) {
         'hash_wash': '洗码（哈希规避）',
         'p123': '123云盘', 'cloud189': '天翼云盘', 'yun139': '139云盘',
         'recycle_clean': '回收站清理',
+        'rss_picker': 'RSS 订阅池',
         'emos': 'Emby 云盘', 'telegram': 'Telegram', 'guessit': 'GuessIt 解析',
         'emya_db': 'Emby 数据库', 'downloaders': '下载器列表',
     };
@@ -2251,3 +2362,1077 @@ async function runRecycleClean(provider, dryRun) {
         setRecycleButtonsBusy(provider, false);
     }
 }
+
+// ===== RSS 订阅池页面逻辑 =====
+
+function switchRssSubTab(tabName) {
+    state.rssSubTab = tabName;
+    el.rssSubTabs.forEach(t => t.classList.toggle('active', t.dataset.tab === tabName));
+    if (el.rssPoolCard) el.rssPoolCard.style.display = tabName === 'pool' ? '' : 'none';
+    if (el.rssCandidatesCard) el.rssCandidatesCard.style.display = tabName === 'candidates' ? '' : 'none';
+    if (tabName === 'pool') loadRssPool();
+    else loadRssCandidates();
+}
+
+async function loadRssPickerAll() {
+    await loadRssPickerStatus();
+    if (state.rssSubTab === 'pool') await loadRssPool();
+    else await loadRssCandidates();
+}
+
+async function loadRssPickerStatus() {
+    try {
+        const res = await loadRssPickerStatusFromApi();
+        const s = res.status || {};
+        state.rssStatus = s;
+        if (el.rssStatusBadge) {
+            el.rssStatusBadge.textContent = s.enabled ? (s.running ? '运行中...' : `自动调度 · 每 ${s.poll_interval_min} 分钟`) : '已停用';
+            el.rssStatusBadge.className = 'badge ' + (s.enabled ? 'badge-success' : 'badge-warning');
+        }
+        const capVal = s.pool_cap_gb ?? 70;
+        if (el.rssStatPool) el.rssStatPool.textContent = `${s.pool_used_gb ?? 0} / ${capVal}G`;
+        if (el.rssSubtitleLine) el.rssSubtitleLine.textContent = `先下载后对比（${capVal}G 做种缓冲池 · 国产剧洗码直传 · 外剧/动漫延迟等 139 秒传）`;
+        if (el.rssMeterTitle) el.rssMeterTitle.textContent = `本地 ${capVal}G 缓冲池容量水位`;
+        if (el.rssPoolTab) el.rssPoolTab.textContent = `${capVal}G 缓冲池实时监控`;
+        if (el.rssStatComparing) el.rssStatComparing.textContent = String(s.qb_counts?.comparing ?? 0);
+        if (el.rssStatRapid) el.rssStatRapid.textContent = String(s.qb_counts?.rapid_wait ?? 0);
+        if (el.rssStatLocked) el.rssStatLocked.textContent = `${s.locked_groups_count ?? 0} 组 / ${s.today_admitted_gb ?? 0}G`;
+        if (el.rssStatUpload) {
+            const ug = s.today_real_upload_gb ?? 0;
+            const uc = s.today_real_upload_count ?? 0;
+            el.rssStatUpload.textContent = `${ug}G (${uc})`;
+        }
+        if (el.rssPoolProgressBar) {
+            const pct = s.pool_cap_gb > 0 ? Math.min(100, Math.round((s.pool_used_gb / s.pool_cap_gb) * 100)) : 0;
+            el.rssPoolProgressBar.style.width = `${pct}%`;
+            el.rssPoolProgressBar.style.background = pct >= 90 ? 'var(--red)' : (pct >= 75 ? 'var(--yellow)' : 'var(--accent)');
+        }
+        if (el.rssStrategyLine) {
+            el.rssStrategyLine.textContent = `实际已占 ${s.pool_used_gb ?? 0}G（队列总重 ${s.pool_reserved_gb ?? 0}G · 下载对比上限 ${s.comparing_pool_max_pct ?? 60}% · ${s.pool_high_watermark_pct ?? 85}% 预排空）· 仅免费(余≥${s.min_free_left_hours ?? 0.5}h) · 缺库优先 · 电影≤${s.max_torrent_size_gb ?? 15}G(WEB-DL≤${s.max_movie_webdl_gb ?? 20}G) / 剧集≤${s.max_tv_size_gb ?? 35}G(大包拆下≤${s.max_partial_pack_gb ?? 150}G) · 预对比 ${s.pre_compare_wait_hours ?? 0.5}h / 对比窗 ${s.compare_window_hours}h · 每 ${s.rapid_probe_interval_hours ?? 0.5}h 试秒传（至少蹲守 ${s.min_rapid_wait_hours ?? 3}h · 连败 ${s.rapid_pressure_max_probes ?? 8} 次 · 保底 ${s.foreign_delay_hours}h）· 磁盘剩余 ${s.disk_free_gb}G`;
+        }
+        if (el.rssLastRunLine) {
+            const ls = s.last_summary || {};
+            el.rssLastRunLine.textContent = s.last_run_at
+                ? `最近轮询 ${s.last_run_at.replace('T', ' ').slice(0, 19)}：抓种 ${ls.polled ?? 0} / 新增 ${ls.new_candidates ?? 0} / 入池 ${ls.admitted ?? 0} / 选定冠军 ${ls.winners ?? 0} / 淘汰 ${ls.eliminated ?? 0} / 唤醒 ${ls.woken ?? 0}${ls.probed ? ' / 试秒传 ' + ls.probed + '(中' + (ls.probe_hits ?? 0) + ')' : ''}${ls.emya_skipped ? ' / Emya已有优版跳过 ' + ls.emya_skipped : ''}${ls.evicted ? ' / 水位提前释放 ' + ls.evicted : ''}${ls.seed_completed ? ' / 保种到期清理 ' + ls.seed_completed : ''}${ls.pending_expired ? ' / 过期裁剪 ' + ls.pending_expired : ''}`
+                : `Cookie 状态：${s.has_cookie ? '已就绪' : '未配置（请点击右上角设置）'}`;
+        }
+        if (el.rssUploadHistoryLine) {
+            const realGb = s.today_real_upload_gb ?? 0;
+            const realCnt = s.today_real_upload_count ?? 0;
+            const rapidGb = s.today_rapid_upload_gb ?? 0;
+            const rapidCnt = s.today_rapid_upload_count ?? 0;
+            const days = (s.recent_daily_uploads || [])
+                .filter(d => d.real_upload_count > 0 || d.rapid_upload_count > 0)
+                .map(d => `${d.date.slice(5)}: 实传${d.real_upload_gb}G(${d.real_upload_count})` + (d.rapid_upload_count > 0 ? `/秒传${d.rapid_upload_gb}G` : ''))
+                .join(' ｜ ');
+            el.rssUploadHistoryLine.textContent = `今日真实上传(不含秒传): ${realGb}G (${realCnt}个) · 今日秒传: ${rapidGb}G (${rapidCnt}个)` + (days ? ` · 近几日: ${days}` : '');
+        }
+    } catch (e) {
+        if (el.rssStatusBadge) {
+            el.rssStatusBadge.textContent = '加载失败';
+            el.rssStatusBadge.className = 'badge badge-danger';
+        }
+    }
+}
+
+function formatMediaClassBadge(mclass) {
+    if (mclass === 'domestic_tv') return '<span class="badge badge-info rss-nowrap">国产 · 洗码</span>';
+    if (mclass === 'anime') return '<span class="badge badge-warning rss-nowrap">动漫 · 秒传</span>';
+    return '<span class="badge badge-success rss-nowrap">外剧 · 秒传</span>';
+}
+
+function formatPoolStageBadge(item) {
+    if (item.stage === 'comparing') return '<span class="badge badge-warning rss-nowrap">对比观察中</span>';
+    if (item.stage === 'rapid_wait') {
+        const probeHint = item.progress >= 100
+            ? (item.probe_count > 0
+                ? `<div class="rss-nowrap" style="font-size:0.72rem;color:var(--text-muted);margin-top:2px">已试 ${item.probe_count} 次 · ${item.next_probe_hours > 0 ? item.next_probe_hours + 'h后重测' : '待重测'}</div>`
+                : '<div class="rss-nowrap" style="font-size:0.72rem;color:var(--text-muted);margin-top:2px">待首次试秒传</div>')
+            : '';
+        return `<span class="badge badge-info rss-nowrap">保底剩 ${item.wait_left_hours ?? '?'}h</span>${probeHint}`;
+    }
+    if (item.stage === 'ready') return '<span class="badge badge-success rss-nowrap">待上传入库</span>';
+    if (item.stage === 'manual') return '<span class="badge badge-info rss-nowrap">手动 · 8086</span>';
+    if (item.stage === 'seeding') return `<span class="badge badge-success rss-nowrap">已上传保种 · 剩 ${item.wait_left_hours ?? 0}h</span>`;
+    return `<span class="badge rss-nowrap">${escapeHtml(item.state || '未知')}</span>`;
+}
+
+function formatQbStateCn(st) {
+    const map = {
+        'downloading': '下载中', 'queuedDL': '排队等待', 'stalledDL': '无速停滞',
+        'metaDL': '解析种子', 'uploading': '做种中', 'stalledUP': '等待做种',
+        'queuedUP': '排队做种', 'checkingDL': '校验中', 'pausedDL': '已暂停',
+        'stoppedDL': '已停止', 'error': '错误'
+    };
+    return map[st] || st || '未知';
+}
+
+function renderRssPoolTable() {
+    if (!el.rssPoolTableBody) return;
+    let items = state.rssPoolItems || [];
+    if (state.rssPoolStage) {
+        if (state.rssPoolStage === 'downloading') items = items.filter(i => i.progress < 100 && i.state !== 'queuedDL');
+        else if (state.rssPoolStage === 'queued') items = items.filter(i => i.state === 'queuedDL');
+        else items = items.filter(i => i.stage === state.rssPoolStage);
+    }
+    if (state.rssPoolSearch) {
+        const q = state.rssPoolSearch;
+        items = items.filter(i => ((i.display_title || '') + ' ' + (i.title || i.name || '') + ' ' + (i.group_key || '')).toLowerCase().includes(q));
+    }
+    if (el.rssPoolCountText) el.rssPoolCountText.textContent = `共 ${items.length} 项`;
+    if (!items.length) {
+        el.rssPoolTableBody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><p>暂无匹配的池内任务</p></div></td></tr>';
+        return;
+    }
+    el.rssPoolTableBody.innerHTML = items.map(it => {
+        const canSetWinner = it.stage === 'comparing' && it.torrent_id;
+        const canWake = (it.progress >= 100 || it.stage === 'manual') && it.stage !== 'ready' && it.stage !== 'seeding';
+        const barColor = it.progress >= 100 ? 'var(--green)' : (it.dlspeed_mb > 0.1 ? 'var(--accent)' : 'var(--yellow)');
+        const dlColor = it.dlspeed_mb >= 0.1 ? 'var(--green)' : (it.state === 'downloading' || it.state === 'stalledDL' ? 'var(--yellow)' : 'var(--text-muted)');
+        return `<tr>
+            <td>
+                <div class="rss-title" title="${escapeHtml(it.display_title || it.title || it.name)}">${it.is_sub ? '<span class="badge badge-info" style="margin-right:4px">订阅</span>' : ''}${it.is_manual ? '<span class="badge" style="margin-right:4px">8086手动</span>' : ''}${escapeHtml(it.display_title || it.title || it.name)}</div>
+                <div class="rss-sub" title="${escapeHtml(it.group_key || '')}">${escapeHtml(it.group_key || '未分组')}</div>
+            </td>
+            <td>${formatMediaClassBadge(it.media_class)}</td>
+            <td>${formatPoolStageBadge(it)}</td>
+            <td>
+                <div class="rss-nowrap" style="font-size:0.8125rem;font-weight:500">${it.progress}% · ${it.size_gb}G</div>
+                <div class="rss-mini-bar"><div class="rss-mini-fill" style="width:${Math.min(100, it.progress)}%;background:${barColor}"></div></div>
+                <div class="rss-nowrap" style="font-size:0.72rem;color:var(--text-muted)">${escapeHtml(formatQbStateCn(it.state))}</div>
+            </td>
+            <td>
+                <div class="rss-nowrap" style="font-size:0.8125rem;color:${dlColor};font-weight:500">↓ ${it.dlspeed_mb} MB/s</div>
+                <div class="rss-nowrap" style="font-size:0.72rem;color:var(--text-muted)">↑ ${it.upspeed_mb} MB/s · 种 ${it.num_seeds}</div>
+            </td>
+            <td>
+                <div class="rss-nowrap" style="font-size:0.8125rem">${it.quality_score || '-'} 分</div>
+                <div class="rss-nowrap" style="font-size:0.72rem;color:var(--text-muted)">分享率 ${it.ratio}</div>
+            </td>
+            <td>
+                <div class="rss-actions">
+                    ${canSetWinner ? `<button class="btn btn-secondary btn-sm" data-rss-action="set_winner" data-hash="${escapeHtml(it.hash)}">设为主版</button>` : ''}
+                    ${canWake ? `<button class="btn btn-primary btn-sm" data-rss-action="wake" data-hash="${escapeHtml(it.hash)}">立即上传</button>` : ''}
+                    <button class="btn btn-danger btn-sm" data-rss-action="eliminate" data-hash="${escapeHtml(it.hash)}">删除</button>
+                </div>
+            </td>
+        </tr>`;
+    }).join('');
+}
+
+async function loadRssPool() {
+    if (!el.rssPoolTableBody) return;
+    try {
+        const res = await loadRssPickerPoolFromApi();
+        state.rssPoolItems = res.items || [];
+        renderRssPoolTable();
+    } catch (e) {
+        el.rssPoolTableBody.innerHTML = `<tr><td colspan="7" style="color:var(--red)">加载失败: ${escapeHtml(e.message)}</td></tr>`;
+    }
+}
+
+async function loadRssCandidates() {
+    if (!el.rssCandTableBody) return;
+    try {
+        const res = await loadRssPickerCandidatesFromApi(state.rssCandVerdict, state.rssCandSearch, state.rssCandPage, state.rssCandPageSize);
+        const items = res.items || [];
+        const total = res.total || 0;
+        const maxPage = Math.max(1, Math.ceil(total / state.rssCandPageSize));
+        if (el.rssCandPageInfo) el.rssCandPageInfo.textContent = `第 ${state.rssCandPage} / ${maxPage} 页（共 ${total} 条）`;
+        if (el.rssCandPrevBtn) el.rssCandPrevBtn.disabled = state.rssCandPage <= 1;
+        if (el.rssCandNextBtn) el.rssCandNextBtn.disabled = state.rssCandPage >= maxPage;
+        if (!items.length) {
+            el.rssCandTableBody.innerHTML = '<tr><td colspan="6"><div class="empty-state"><p>暂无匹配记录</p></div></td></tr>';
+            return;
+        }
+        const verdictBadgeMap = {
+            'comparing': ['badge-warning', '对比中'],
+            'rapid_wait': ['badge-info', '等秒传'],
+            'ready': ['badge-success', '待上传'],
+            'done': ['badge-success', '已完结'],
+            'eliminated': ['badge-danger', '已淘汰'],
+            'stalled': ['badge-danger', '死种清理'],
+            'skip': ['', '跳过'],
+            'pending': ['', '待处理'],
+        };
+        el.rssCandTableBody.innerHTML = items.map(r => {
+            const vb = verdictBadgeMap[r.verdict] || ['', r.verdict];
+            const gb = ((r.size_bytes || 0) / (1024 ** 3)).toFixed(2);
+            return `<tr>
+                <td>${r.torrent_id}</td>
+                <td>
+                    <div class="rss-title" title="${escapeHtml(r.display_title || r.title)}">${escapeHtml(r.display_title || r.title)}</div>
+                    <div class="rss-sub" title="${escapeHtml(r.group_key || '')}">${escapeHtml(r.group_key || '')}</div>
+                </td>
+                <td>
+                    ${formatMediaClassBadge(r.media_class)}
+                    <div style="font-size:0.75rem;color:var(--text-muted);margin-top:3px">${gb} GB · 剩免 ${r.free_left_hours ?? '-'}h</div>
+                </td>
+                <td>做种 ${r.seeders ?? 0} · 评分 ${r.quality_score ?? 0}</td>
+                <td>
+                    <span class="badge ${vb[0]}">${escapeHtml(vb[1])}</span>
+                    <div style="font-size:0.75rem;color:var(--text-muted);margin-top:2px">${escapeHtml(r.reason || '')}</div>
+                </td>
+                <td style="font-size:0.8125rem;color:var(--text-muted)">${escapeHtml((r.pub_time || '').replace('T', ' ').slice(0, 19))}</td>
+            </tr>`;
+        }).join('');
+    } catch (e) {
+        el.rssCandTableBody.innerHTML = `<tr><td colspan="6" style="color:var(--red)">加载失败: ${escapeHtml(e.message)}</td></tr>`;
+    }
+}
+
+async function runRssPickerNow() {
+    if (el.rssRunNowBtn) el.rssRunNowBtn.disabled = true;
+    try {
+        showToast('正在执行一轮 RSS 抓种与对比池调度...', 'info');
+        const res = await runRssPickerNowViaApi();
+        if (res.skipped) {
+            showToast(res.message || '正在执行中', 'warning');
+        } else if (res.success) {
+            const s = res.summary || {};
+            showToast(`本轮完成：抓种 ${s.polled ?? 0} / 入池 ${s.admitted ?? 0} / 冠军 ${s.winners ?? 0} / 淘汰 ${s.eliminated ?? 0} / 唤醒 ${s.woken ?? 0}`, 'success');
+        } else {
+            showToast('执行失败: ' + (res.message || ''), 'error');
+        }
+        await loadRssPickerAll();
+    } catch (e) {
+        showToast('执行异常: ' + e.message, 'error');
+    } finally {
+        if (el.rssRunNowBtn) el.rssRunNowBtn.disabled = false;
+    }
+}
+
+function handleRssPoolAction(qbHash, action) {
+    const item = (state.rssPoolItems || []).find(x => (x.hash || '').toLowerCase() === (qbHash || '').toLowerCase());
+    const isManual = Boolean(item && item.is_manual);
+    const isIncompleteManual = Boolean(isManual && (item.progress || 0) < 100);
+    const titleMap = {
+        'wake': isManual ? '确认立即上传手动任务' : '确认立即唤醒上传',
+        'eliminate': '确认淘汰删除种子',
+        'set_winner': '确认设为该剧唯一版本',
+    };
+    const msgMap = {
+        'wake': isIncompleteManual
+            ? '该 8086 手动任务仍在下载中，确认后将标记为下载完成立即直传并绕过查重（国产剧会自动洗码）。'
+            : (isManual
+                ? '将立即重新触发该 8086 手动任务的整理与上传流程并绕过查重（国产剧会自动洗码）。'
+                : '将取消秒传等待并立即交由整理上传流程（国产剧会自动洗码，外剧/动漫原文件直接测秒传）。'),
+        'eliminate': '将从 qBittorrent 彻底删除该种子及本地文件（不上传网盘）。',
+        'set_winner': '将立即锁定当前版本为冠军并删除同组其他对比版本，按类型路由上传或继续等秒传。',
+    };
+    showConfirm(titleMap[action] || '确认操作', msgMap[action] || '是否继续？', async () => {
+        try {
+            const res = await rssPickerActionViaApi(qbHash, action);
+            showToast(res.message || '操作成功', 'success');
+            await loadRssPickerAll();
+        } catch (e) {
+            showToast('操作失败: ' + e.message, 'error');
+        }
+    });
+}
+
+function showRssConfigModal() {
+    const s = state.rssStatus || {};
+    const elTitle = document.getElementById('modalTitle');
+    const elBody = document.getElementById('modalBody');
+    const elFooter = document.getElementById('modalFooter');
+    const elConfirm = document.getElementById('modalConfirmBtn');
+    const elCancel = document.getElementById('modalCancelBtn');
+
+    if (elTitle) elTitle.textContent = 'RSS 订阅池策略与 Cookie 配置';
+    if (elBody) {
+        elBody.innerHTML = `
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+                <div>
+                    <label class="form-label">启用自动轮询调度</label>
+                    <select id="rc_enabled" class="form-input">
+                        <option value="true" ${s.enabled ? 'selected' : ''}>启用</option>
+                        <option value="false" ${!s.enabled ? 'selected' : ''}>停用</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label">轮询间隔（分钟）</label>
+                    <input id="rc_poll" type="number" class="form-input" value="${s.poll_interval_min ?? 10}">
+                </div>
+                <div>
+                    <label class="form-label">入池前元信息预对比（小时，0=立即下）</label>
+                    <input id="rc_precompare" type="number" step="0.1" min="0" class="form-input" value="${s.pre_compare_wait_hours ?? 0.5}">
+                </div>
+                <div>
+                    <label class="form-label">同剧多版本对比窗（小时）</label>
+                    <input id="rc_compare" type="number" step="0.5" class="form-input" value="${s.compare_window_hours ?? 6}">
+                </div>
+                <div>
+                    <label class="form-label">外剧/动漫保底直传时间（小时）</label>
+                    <input id="rc_fdelay" type="number" step="1" class="form-input" value="${s.foreign_delay_hours ?? 48}">
+                </div>
+                <div>
+                    <label class="form-label">试秒传探测间隔（小时，0=不提前试）</label>
+                    <input id="rc_probe_h" type="number" step="0.05" min="0" class="form-input" value="${s.rapid_probe_interval_hours ?? 3}">
+                </div>
+                <div>
+                    <label class="form-label">高水位连续未秒传转直传次数（0=死等保底）</label>
+                    <input id="rc_maxprobes" type="number" min="0" class="form-input" value="${s.rapid_pressure_max_probes ?? 4}">
+                </div>
+                <div>
+                    <label class="form-label">缓冲池预排空高水位（%，50-95）</label>
+                    <input id="rc_hwmpct" type="number" step="1" min="50" max="95" class="form-input" value="${s.pool_high_watermark_pct ?? 85}">
+                </div>
+                <div>
+                    <label class="form-label">等秒传最少保护时长（小时，防被提前踢出）</label>
+                    <input id="rc_minrw" type="number" step="0.5" min="0" class="form-input" value="${s.min_rapid_wait_hours ?? 3}">
+                </div>
+                <div>
+                    <label class="form-label">下载/对比区最大占比（%，30-95，留余量给等秒传）</label>
+                    <input id="rc_cmppct" type="number" step="5" min="30" max="95" class="form-input" value="${s.comparing_pool_max_pct ?? 60}">
+                </div>
+                <div>
+                    <label class="form-label">上传后最低保种时长（小时，0=立即删）</label>
+                    <input id="rc_minseedh" type="number" step="1" min="0" class="form-input" value="${s.min_seed_hours ?? 0}">
+                </div>
+                <div>
+                    <label class="form-label">热门外剧加速完成阈值 / 保底(h)</label>
+                    <div style="display:flex;gap:6px">
+                        <input id="rc_hotsnatched" type="number" min="1" class="form-input" value="${s.foreign_hot_min_snatched ?? 5}" title="完成数阈值">
+                        <input id="rc_hotdelay" type="number" step="1" min="0" class="form-input" value="${s.foreign_hot_delay_hours ?? 12}" title="热门保底小时">
+                    </div>
+                </div>
+                <div>
+                    <label class="form-label">未入池候选过期清理（小时，0=不清理）</label>
+                    <input id="rc_exp_h" type="number" step="6" min="0" class="form-input" value="${s.pending_expire_hours ?? 48}">
+                </div>
+                <div>
+                    <label class="form-label">国产剧洗码前延迟（小时，0=立即）</label>
+                    <input id="rc_ddelay" type="number" step="0.5" class="form-input" value="${s.domestic_delay_hours ?? 0}">
+                </div>
+                <div>
+                    <label class="form-label">国产剧分辨率偏好</label>
+                    <select id="rc_dpref" class="form-input">
+                        <option value="best" ${(s.domestic_prefer || 'best') === 'best' ? 'selected' : ''}>最高画质优先 (2160p > 1080p)</option>
+                        <option value="1080p" ${s.domestic_prefer === '1080p' ? 'selected' : ''}>1080p 优先</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label">缓冲池容量上限（GB）</label>
+                    <input id="rc_cap" type="number" class="form-input" value="${s.pool_cap_gb ?? 100}">
+                </div>
+                <div>
+                    <label class="form-label">单种体积上限-电影（GB）</label>
+                    <input id="rc_maxsize" type="number" class="form-input" value="${s.max_torrent_size_gb ?? 15}">
+                </div>
+                <div>
+                    <label class="form-label">单种上限-电影 WEB-DL（GB）</label>
+                    <input id="rc_maxmweb" type="number" class="form-input" value="${s.max_movie_webdl_gb ?? 20}">
+                </div>
+                <div>
+                    <label class="form-label">单种上限-剧集/动漫/合集（GB）</label>
+                    <input id="rc_maxtvsize" type="number" class="form-input" value="${s.max_tv_size_gb ?? 35}">
+                </div>
+                <div>
+                    <label class="form-label">大包仅下缺集上限（GB，0=不拆）</label>
+                    <input id="rc_maxpart" type="number" class="form-input" value="${s.max_partial_pack_gb ?? 150}">
+                </div>
+                <div>
+                    <label class="form-label">屏蔽组独播缺库兜底延迟（小时）</label>
+                    <input id="rc_soloh" type="number" step="1" class="form-input" value="${s.solo_excluded_delay_hours ?? 12}">
+                </div>
+                <div>
+                    <label class="form-label">前置屏蔽 REMUX / DIY / CAM 源</label>
+                    <select id="rc_badfmt" class="form-input">
+                        <option value="true" ${s.exclude_bad_formats !== false ? 'selected' : ''}>启用（屏蔽低质与原盘包）</option>
+                        <option value="false" ${s.exclude_bad_formats === false ? 'selected' : ''}>停用</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label">最小做种数门槛</label>
+                    <input id="rc_minseed" type="number" class="form-input" value="${s.min_seeders ?? 1}">
+                </div>
+                <div>
+                    <label class="form-label">龟速超时删除（活跃小时）</label>
+                    <input id="rc_stallh" type="number" step="0.5" class="form-input" value="${s.stall_abort_hours ?? 1.5}">
+                </div>
+                <div>
+                    <label class="form-label">最低速度要求（KB/s，低于则超时删）</label>
+                    <input id="rc_minspd" type="number" step="10" class="form-input" value="${s.min_dl_speed_kbps ?? 100}">
+                </div>
+                <div>
+                    <label class="form-label">每日下载上限（GB）</label>
+                    <input id="rc_budget" type="number" class="form-input" value="${s.daily_download_budget_gb ?? 700}">
+                </div>
+                <div>
+                    <label class="form-label">入池最低剩余免费时长（小时，防到期扣流量）</label>
+                    <input id="rc_minfree" type="number" step="0.25" min="0" class="form-input" value="${s.min_free_left_hours ?? 0.5}">
+                </div>
+                <div>
+                    <label class="form-label">Emya 库画质对比（优版则不传）</label>
+                    <select id="rc_emyadedup" class="form-input">
+                        <option value="true" ${s.emya_dedup_enabled !== false ? 'selected' : ''}>启用（优先查 Emya 数据库）</option>
+                        <option value="false" ${s.emya_dedup_enabled === false ? 'selected' : ''}>停用</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label">Emya Emby API 地址（可选备用）</label>
+                    <input id="rc_emyaurl" type="text" class="form-input" placeholder="https://your-emya-domain" value="${escapeHtml(s.emya_api_url || '')}">
+                </div>
+                <div style="grid-column:1/-1">
+                    <label class="form-label">Emya API 密钥（可选，${s.has_emya_api_key ? '已配置，留空保持不变' : '未配置时自动直连 emya_db'}）</label>
+                    <input id="rc_emyakey" type="password" class="form-input" placeholder="输入从 Emya 后台生成的原生 API 密钥...">
+                </div>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px">
+                <div>
+                    <label class="form-label">PT 站点地址 site_base_url（NexusPHP 风格）</label>
+                    <input id="rc_siteurl" type="text" class="form-input" placeholder="https://pt.example.com" value="${escapeHtml(s.site_base_url || '')}">
+                </div>
+                <div>
+                    <label class="form-label">站点 Passkey（${s.has_passkey ? '已配置，留空保持不变' : '未配置'}）</label>
+                    <input id="rc_passkey" type="password" class="form-input" placeholder="下载种子用的 passkey">
+                </div>
+            </div>
+            <div style="margin-top:12px">
+                <label class="form-label">更新站点 Cookie（留空则保持现有 Cookie 不变）</label>
+                <textarea id="rc_cookie" class="form-input" rows="2" placeholder="c_secure_uid=...; c_secure_pass=..."></textarea>
+            </div>
+        `;
+    }
+    if (elFooter) elFooter.style.display = 'flex';
+    if (elConfirm) {
+        elConfirm.textContent = '保存并生效';
+        elConfirm.onclick = async () => {
+            const payload = {
+                enabled: document.getElementById('rc_enabled').value === 'true',
+                poll_interval_min: parseInt(document.getElementById('rc_poll').value || '10', 10),
+                pre_compare_wait_hours: parseFloat(document.getElementById('rc_precompare').value || '0.5'),
+                compare_window_hours: parseFloat(document.getElementById('rc_compare').value || '6'),
+                min_seed_hours: parseFloat(document.getElementById('rc_minseedh').value || '0'),
+                foreign_hot_min_snatched: parseInt(document.getElementById('rc_hotsnatched').value || '5', 10),
+                foreign_hot_delay_hours: parseFloat(document.getElementById('rc_hotdelay').value || '12'),
+                pending_expire_hours: parseFloat(document.getElementById('rc_exp_h').value || '48'),
+                foreign_delay_hours: parseFloat(document.getElementById('rc_fdelay').value || '48'),
+                rapid_probe_interval_hours: parseFloat(document.getElementById('rc_probe_h').value || '3'),
+                rapid_pressure_max_probes: parseInt(document.getElementById('rc_maxprobes').value || '4', 10),
+                pool_high_watermark_pct: parseFloat(document.getElementById('rc_hwmpct').value || '85'),
+                min_rapid_wait_hours: parseFloat(document.getElementById('rc_minrw').value || '3'),
+                comparing_pool_max_pct: parseFloat(document.getElementById('rc_cmppct').value || '60'),
+                domestic_delay_hours: parseFloat(document.getElementById('rc_ddelay').value || '0'),
+                domestic_prefer: document.getElementById('rc_dpref').value,
+                pool_cap_gb: parseFloat(document.getElementById('rc_cap').value || '100'),
+                max_torrent_size_gb: parseFloat(document.getElementById('rc_maxsize').value || '15'),
+                max_tv_size_gb: parseFloat(document.getElementById('rc_maxtvsize').value || '35'),
+                max_partial_pack_gb: parseFloat(document.getElementById('rc_maxpart').value || '150'),
+                solo_excluded_delay_hours: parseFloat(document.getElementById('rc_soloh').value || '12'),
+                max_movie_webdl_gb: parseFloat(document.getElementById('rc_maxmweb').value || '20'),
+                exclude_bad_formats: document.getElementById('rc_badfmt').value === 'true',
+                min_seeders: parseInt(document.getElementById('rc_minseed').value || '1', 10),
+                stall_abort_hours: parseFloat(document.getElementById('rc_stallh').value || '1.5'),
+                min_dl_speed_kbps: parseFloat(document.getElementById('rc_minspd').value || '100'),
+                daily_download_budget_gb: parseFloat(document.getElementById('rc_budget').value || '700'),
+                min_free_left_hours: parseFloat(document.getElementById('rc_minfree').value || '0.5'),
+                emya_dedup_enabled: document.getElementById('rc_emyadedup').value === 'true',
+                emya_api_url: (document.getElementById('rc_emyaurl').value || '').trim(),
+                site_base_url: (document.getElementById('rc_siteurl').value || '').trim(),
+            };
+            const pk = (document.getElementById('rc_passkey').value || '').trim();
+            if (pk) payload.passkey = pk;
+            const ck = (document.getElementById('rc_cookie').value || '').trim();
+            if (ck) payload.cookie = ck;
+            const ekey = (document.getElementById('rc_emyakey').value || '').trim();
+            if (ekey) payload.emya_api_key = ekey;
+            hideModal();
+            try {
+                const res = await saveRssPickerConfigViaApi(payload);
+                showToast(res.message || '配置已保存', 'success');
+                await loadRssPickerAll();
+            } catch (e) {
+                showToast('保存失败: ' + e.message, 'error');
+            }
+        };
+    }
+    if (elCancel) elCancel.onclick = hideModal;
+    showModal();
+}
+
+// ===== 影视订阅管理（MoviePilot 风格） =====
+
+function switchSubFilter(st) {
+    state.subFilterState = st;
+    if (el.subFilterTabs) {
+        el.subFilterTabs.forEach(t => t.classList.toggle('active', (t.dataset.state || '') === st));
+    }
+    renderSubscriptionsGrid();
+}
+
+function formatSubStateBadge(st) {
+    if (st === 'R') return '<span class="badge badge-success">订阅中</span>';
+    if (st === 'S') return '<span class="badge badge-warning">已暂停</span>';
+    if (st === 'C') return '<span class="badge badge-info">已完成</span>';
+    return `<span class="badge">${escapeHtml(st || '未知')}</span>`;
+}
+
+function formatWashModeBadge(sub) {
+    if (sub.wash_mode === 'force') return '<span class="badge badge-info">强制洗码</span>';
+    if (sub.wash_mode === 'none') return '<span class="badge">不洗码</span>';
+    return sub.is_domestic
+        ? '<span class="badge badge-info">国产 · 自动洗码</span>'
+        : '<span class="badge">自动洗码策略</span>';
+}
+
+async function loadSubscriptions() {
+    if (!el.subGridContainer) return;
+    try {
+        const res = await listSubscriptionsApi();
+        state.subItems = res.items || [];
+        const items = state.subItems;
+        if (el.subStatTotal) el.subStatTotal.textContent = String(items.length);
+        if (el.subStatRunning) el.subStatRunning.textContent = String(items.filter(x => x.state === 'R').length);
+        if (el.subStatCompleted) el.subStatCompleted.textContent = String(items.filter(x => x.state === 'C').length);
+        if (el.subStatHits) {
+            const totalHits = items.reduce((acc, x) => acc + (x.hit_count || 0), 0);
+            el.subStatHits.textContent = String(totalHits);
+        }
+        renderSubscriptionsGrid();
+    } catch (e) {
+        el.subGridContainer.innerHTML = `<div class="empty-state" style="color:var(--red)"><p>加载订阅失败: ${escapeHtml(e.message)}</p></div>`;
+    }
+}
+
+function renderSubscriptionsGrid() {
+    if (!el.subGridContainer) return;
+    let items = state.subItems || [];
+    if (state.subFilterState) {
+        items = items.filter(x => x.state === state.subFilterState);
+    }
+    if (state.subSearch) {
+        const q = state.subSearch.toLowerCase();
+        items = items.filter(x => (
+            (x.title || '') + ' ' + (x.original_title || '') + ' ' +
+            (x.english_title || '') + ' ' + (x.keywords || '') + ' ' + (x.tmdb_id || '')
+        ).toLowerCase().includes(q));
+    }
+    if (!items.length) {
+        el.subGridContainer.innerHTML = '<div class="empty-state" style="grid-column:1/-1"><p>暂无订阅，点击右上角「+ 添加订阅」手动选择剧集或电影</p></div>';
+        return;
+    }
+    el.subGridContainer.innerHTML = items.map(sub => {
+        const posterHtml = sub.poster_url
+            ? `<img class="sub-poster" src="${escapeHtml(sub.poster_url)}" alt="${escapeHtml(sub.title)}" loading="lazy" onerror="this.style.display='none'">`
+            : `<div class="sub-poster">${escapeHtml(sub.media_type === 'movie' ? '电影' : '剧集')}</div>`;
+        const seasonTag = sub.media_type === 'tv' ? `S${String(sub.season || 1).padStart(2, '0')}` : '电影';
+        const eps = sub.downloaded_episodes || [];
+        let pct = 0;
+        if (sub.media_type === 'movie') {
+            pct = eps.includes(1) ? 100 : 0;
+        } else if (sub.total_episode > 0) {
+            const expected = Math.max(1, sub.total_episode - (sub.start_episode || 1) + 1);
+            const done = eps.filter(e => e >= (sub.start_episode || 1) && e <= sub.total_episode).length;
+            pct = Math.min(100, Math.round((done / expected) * 100));
+        } else {
+            pct = eps.length > 0 ? 50 : 0;
+        }
+        const epsPreview = eps.length
+            ? (sub.media_type === 'movie' ? '已命中片源' : `已追集: ${eps.slice(0, 12).join(',')}${eps.length > 12 ? '...' : ''}`)
+            : '尚未命中';
+        const timeHint = sub.last_match_at
+            ? `最近命中 ${sub.last_match_at.replace('T', ' ').slice(5, 16)}`
+            : (sub.last_search_at ? `最近搜种 ${sub.last_search_at.replace('T', ' ').slice(5, 16)}` : '待搜种');
+
+        return `<div class="sub-card" data-sub-id="${sub.id}">
+            <div class="sub-card-main">
+                ${posterHtml}
+                <div class="sub-info">
+                    <div class="sub-title-row">
+                        <div class="sub-title" title="${escapeHtml(sub.title)}">${escapeHtml(sub.title)} ${sub.year ? `<span style="color:var(--text-muted);font-weight:400">(${escapeHtml(sub.year)})</span>` : ''}</div>
+                        ${formatSubStateBadge(sub.state)}
+                    </div>
+                    <div class="sub-meta" title="${escapeHtml(sub.english_title || sub.original_title || '')}">
+                        ${escapeHtml(seasonTag)} · ${sub.tmdb_id ? `TMDB:${escapeHtml(sub.tmdb_id)}` : '自定义关键词'}${sub.english_title ? ` · ${escapeHtml(sub.english_title)}` : ''}
+                    </div>
+                    <div class="sub-badges">
+                        ${formatWashModeBadge(sub)}
+                        ${sub.immediate_upload ? '<span class="badge badge-success">命中直传</span>' : '<span class="badge badge-warning">进对比池</span>'}
+                        ${sub.free_only ? '<span class="badge">仅免费</span>' : '<span class="badge badge-accent">不限免费</span>'}
+                        ${sub.hit_count > 0 ? `<span class="badge">命中 ${sub.hit_count}</span>` : ''}
+                    </div>
+                    <div class="sub-progress-wrap">
+                        <div class="sub-progress-text">
+                            <span>${escapeHtml(sub.progress_text)}</span>
+                            <span title="${escapeHtml(epsPreview)}">${escapeHtml(epsPreview)}</span>
+                        </div>
+                        <div class="sub-progress-bar"><div class="sub-progress-fill" style="width:${pct}%"></div></div>
+                    </div>
+                </div>
+            </div>
+            ${sub.last_error ? `<div style="padding:4px 14px 8px;font-size:0.75rem;color:var(--red)">异常: ${escapeHtml(sub.last_error)}</div>` : ''}
+            <div class="sub-card-footer">
+                <span style="font-size:0.73rem;color:var(--text-muted)">${escapeHtml(timeHint)}</span>
+                <div class="sub-card-actions">
+                    <button class="btn btn-primary btn-sm" data-sub-action="search" data-id="${sub.id}">立即搜种</button>
+                    <button class="btn btn-secondary btn-sm" data-sub-action="hits" data-id="${sub.id}">命中(${sub.hit_count || 0})</button>
+                    <button class="btn btn-secondary btn-sm" data-sub-action="edit" data-id="${sub.id}">编辑</button>
+                    <button class="btn btn-secondary btn-sm" data-sub-action="toggle" data-id="${sub.id}">${sub.state === 'R' ? '暂停' : '恢复'}</button>
+                    <button class="btn btn-danger btn-sm" data-sub-action="delete" data-id="${sub.id}">删除</button>
+                </div>
+            </div>
+        </div>`;
+    }).join('');
+}
+
+async function searchAllSubscriptionsNow() {
+    if (el.subSearchAllBtn) el.subSearchAllBtn.disabled = true;
+    try {
+        showToast('正在为所有订阅搜种匹配...', 'info');
+        const res = await searchAllSubscriptionsApi();
+        const r = res.result || {};
+        showToast(`搜种完成：站内搜索 ${r.searched ?? 0} 次 · 命中 ${r.matched ?? 0} · 下发 ${r.admitted ?? 0}`, 'success');
+        await loadSubscriptions();
+    } catch (e) {
+        showToast('搜种失败: ' + e.message, 'error');
+    } finally {
+        if (el.subSearchAllBtn) el.subSearchAllBtn.disabled = false;
+    }
+}
+
+async function searchOneSubscriptionNow(subId) {
+    try {
+        showToast('正在站点检索该订阅资源...', 'info');
+        const res = await searchOneSubscriptionApi(subId);
+        const r = res.result || {};
+        showToast(`检索完成：命中 ${r.matched ?? 0} · 已下发 ${r.admitted ?? 0}`, (r.admitted || 0) > 0 ? 'success' : 'info');
+        await loadSubscriptions();
+    } catch (e) {
+        showToast('检索失败: ' + e.message, 'error');
+    }
+}
+
+async function toggleSubscriptionState(subId) {
+    const sub = (state.subItems || []).find(x => x.id === Number(subId));
+    if (!sub) return;
+    const nextState = sub.state === 'R' ? 'S' : 'R';
+    try {
+        await updateSubscriptionApi(subId, { state: nextState });
+        showToast(nextState === 'R' ? '已恢复订阅' : '已暂停订阅', 'success');
+        await loadSubscriptions();
+    } catch (e) {
+        showToast('更新状态失败: ' + e.message, 'error');
+    }
+}
+
+function confirmDeleteSubscription(subId) {
+    const sub = (state.subItems || []).find(x => x.id === Number(subId));
+    showConfirm('删除订阅', `确定删除订阅「${sub ? sub.title : subId}」及其命中记录吗？（不会删除已入库网盘文件）`, async () => {
+        try {
+            await deleteSubscriptionApi(subId);
+            showToast('已删除订阅', 'success');
+            await loadSubscriptions();
+        } catch (e) {
+            showToast('删除失败: ' + e.message, 'error');
+        }
+    });
+}
+
+async function showSubscriptionHitsModal(subId) {
+    const sub = (state.subItems || []).find(x => x.id === Number(subId));
+    const elTitle = document.getElementById('modalTitle');
+    const elBody = document.getElementById('modalBody');
+    const elFooter = document.getElementById('modalFooter');
+    const elConfirm = document.getElementById('modalConfirmBtn');
+    const elCancel = document.getElementById('modalCancelBtn');
+    const modalBox = document.querySelector('#modalOverlay .modal');
+    if (modalBox) modalBox.classList.add('modal-lg');
+
+    if (elTitle) elTitle.textContent = `订阅命中记录 · ${sub ? sub.title : ''}`;
+    if (elBody) elBody.innerHTML = '<div style="padding:20px;text-align:center;color:var(--text-muted)">加载中...</div>';
+    if (elFooter) elFooter.style.display = 'flex';
+    if (elConfirm) {
+        elConfirm.textContent = '关闭';
+        elConfirm.onclick = () => { if (modalBox) modalBox.classList.remove('modal-lg'); hideModal(); };
+    }
+    if (elCancel) elCancel.style.display = 'none';
+    showModal();
+
+    try {
+        const res = await getSubscriptionHitsApi(subId);
+        const hits = res.items || [];
+        if (!hits.length) {
+            elBody.innerHTML = '<div class="empty-state"><p>暂未命中任何种子，可点击卡片上的「立即搜种」检索站点</p></div>';
+            return;
+        }
+        const statusMap = {
+            'admitted': ['badge-info', '下载中'],
+            'comparing': ['badge-warning', '对比观察中'],
+            'ready': ['badge-success', '待上传入库'],
+            'seeding': ['badge-success', '已上传保种'],
+            'done': ['badge-success', '已完结'],
+            'failed': ['badge-danger', '已淘汰/失败'],
+        };
+        elBody.innerHTML = `<div class="table-container"><table class="sub-hits-table">
+            <colgroup><col class="col-id"><col class="col-name"><col class="col-ep"><col class="col-size"><col class="col-status"><col class="col-time"></colgroup>
+            <thead><tr><th>ID</th><th>种子名称</th><th>集段</th><th>体积</th><th>状态</th><th>时间</th></tr></thead>
+            <tbody>${hits.map(h => {
+                const st = statusMap[h.status] || ['', h.status];
+                const fullName = h.display_title || h.title || '';
+                return `<tr>
+                    <td>${h.torrent_id}</td>
+                    <td class="sub-hit-name" title="${escapeHtml(fullName)}">${escapeHtml(fullName)}</td>
+                    <td style="font-size:0.8125rem">${escapeHtml(h.episode_key || '-')}</td>
+                    <td style="font-size:0.8125rem">${h.size_gb}G</td>
+                    <td><span class="badge ${st[0]}">${escapeHtml(st[1])}</span></td>
+                    <td style="font-size:0.75rem;color:var(--text-muted)">${escapeHtml((h.created_at || '').replace('T', ' ').slice(5, 16))}</td>
+                </tr>`;
+            }).join('')}</tbody>
+        </table></div>`;
+    } catch (e) {
+        elBody.innerHTML = `<div style="color:var(--red)">加载失败: ${escapeHtml(e.message)}</div>`;
+    }
+}
+
+function showAddSubscriptionModal() {
+    const elTitle = document.getElementById('modalTitle');
+    const elBody = document.getElementById('modalBody');
+    const elFooter = document.getElementById('modalFooter');
+    const elConfirm = document.getElementById('modalConfirmBtn');
+    const elCancel = document.getElementById('modalCancelBtn');
+    const modalBox = document.querySelector('#modalOverlay .modal');
+    if (modalBox) modalBox.classList.add('modal-lg');
+
+    let selectedItem = null;
+    let selectedDetail = null;
+
+    if (elTitle) elTitle.textContent = '添加影视订阅（TMDB 搜索 / 手动选择）';
+    if (elCancel) { elCancel.style.display = ''; elCancel.onclick = () => { if (modalBox) modalBox.classList.remove('modal-lg'); hideModal(); }; }
+    if (elFooter) elFooter.style.display = 'flex';
+
+    if (elBody) {
+        elBody.innerHTML = `
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                <input id="subTmdbQuery" type="text" class="form-input" placeholder="输入中文名、英文名或 TMDB ID（如: 庆余年 / 81821）..." style="flex:1;min-width:220px">
+                <button type="button" class="btn btn-primary btn-sm" id="subTmdbSearchBtn">搜索 TMDB</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="subSitePreviewBtn">站内搜种预览</button>
+            </div>
+            <div id="subTmdbResults" class="tmdb-search-list" style="display:none"></div>
+            <div id="subSitePreviewBox" style="display:none;margin-top:10px;max-height:180px;overflow-y:auto;border:1px solid var(--border);border-radius:8px;padding:8px;background:var(--bg-tertiary)"></div>
+
+            <div class="sub-form-grid">
+                <div>
+                    <label class="form-label">剧集 / 电影名称 *</label>
+                    <input id="sub_title" type="text" class="form-input" placeholder="如：风生水起 / 庆余年">
+                </div>
+                <div>
+                    <label class="form-label">类型</label>
+                    <select id="sub_mtype" class="form-input">
+                        <option value="tv">电视剧 / 动漫 / 综艺 / 纪录片</option>
+                        <option value="movie">电影</option>
+                    </select>
+                </div>
+                <div>
+                    <label class="form-label">英文名 / 别名（匹配纯英文 PT 种子）</label>
+                    <input id="sub_en_title" type="text" class="form-input" placeholder="自动填充或手动填写，如 Rising Turbulence">
+                </div>
+                <div>
+                    <label class="form-label">年份</label>
+                    <input id="sub_year" type="text" class="form-input" placeholder="如 2026">
+                </div>
+                <div id="subSeasonWrap">
+                    <label class="form-label">订阅季号</label>
+                    <select id="sub_season_sel" class="form-input" style="display:none"></select>
+                    <input id="sub_season" type="number" min="1" class="form-input" value="1">
+                </div>
+                <div id="subTotalEpWrap">
+                    <label class="form-label">总集数（0=持续追更）</label>
+                    <input id="sub_total_ep" type="number" min="0" class="form-input" value="0">
+                </div>
+                <div>
+                    <label class="form-label">起始集数</label>
+                    <input id="sub_start_ep" type="number" min="1" class="form-input" value="1">
+                </div>
+                <div>
+                    <label class="form-label">洗码策略（国产剧洗码直传）</label>
+                    <select id="sub_wash_mode" class="form-input">
+                        <option value="auto">自动（国产剧自动洗码）</option>
+                        <option value="force">强制洗码（无论是否国产均洗码）</option>
+                        <option value="none">不洗码（仅重命名上传）</option>
+                    </select>
+                </div>
+                <div style="grid-column:1/-1">
+                    <label class="form-label">额外匹配关键词（逗号分隔，用于别名/站点搜索）</label>
+                    <input id="sub_keywords" type="text" class="form-input" placeholder="多个别名用逗号隔开">
+                </div>
+                <div>
+                    <label class="form-label">包含正则（可选，如 2160p|4K）</label>
+                    <input id="sub_include" type="text" class="form-input" placeholder="留空表示不限制画质">
+                </div>
+                <div>
+                    <label class="form-label">排除正则（可选，如 720p|DV）</label>
+                    <input id="sub_exclude" type="text" class="form-input" placeholder="留空表示不排除">
+                </div>
+                <div style="grid-column:1/-1;display:flex;gap:16px;flex-wrap:wrap;padding-top:4px">
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                        <input id="sub_immediate" type="checkbox" checked> 命中即立即上传（跳过对比池等待）
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                        <input id="sub_free_only" type="checkbox"> 仅限免费种（不勾选=只要有就下）
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                        <input id="sub_skip_emya" type="checkbox"> Emya已有时跳过（不勾选=只要有就上传）
+                    </label>
+                    <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                        <input id="sub_run_now" type="checkbox" checked> 添加后立即站内搜种
+                    </label>
+                </div>
+            </div>
+        `;
+    }
+
+    const qInput = document.getElementById('subTmdbQuery');
+    const searchBtn = document.getElementById('subTmdbSearchBtn');
+    const previewBtn = document.getElementById('subSitePreviewBtn');
+    const resultsDiv = document.getElementById('subTmdbResults');
+    const previewBox = document.getElementById('subSitePreviewBox');
+    const mtypeSel = document.getElementById('sub_mtype');
+    const seasonSel = document.getElementById('sub_season_sel');
+    const seasonInput = document.getElementById('sub_season');
+    const totalEpInput = document.getElementById('sub_total_ep');
+
+    const toggleTvFields = () => {
+        const isTv = mtypeSel.value === 'tv';
+        document.getElementById('subSeasonWrap').style.display = isTv ? '' : 'none';
+        document.getElementById('subTotalEpWrap').style.display = isTv ? '' : 'none';
+    };
+    mtypeSel.addEventListener('change', toggleTvFields);
+
+    const doTmdbSearch = async () => {
+        const q = (qInput.value || '').trim();
+        if (!q) return;
+        searchBtn.disabled = true;
+        searchBtn.textContent = '搜索中...';
+        try {
+            const res = await searchTmdbForSubApi(q);
+            const items = res.items || [];
+            resultsDiv.style.display = 'grid';
+            if (!items.length) {
+                resultsDiv.innerHTML = '<div style="grid-column:1/-1;color:var(--text-muted);font-size:0.8125rem;padding:8px">TMDB 未找到结果，可直接填写下方名称手动订阅</div>';
+                return;
+            }
+            resultsDiv.innerHTML = items.map((it, idx) => `
+                <div class="tmdb-search-item" data-idx="${idx}">
+                    ${it.poster_url ? `<img src="${escapeHtml(it.poster_url)}" alt="">` : `<div class="tmdb-no-poster">${it.media_type === 'movie' ? '电影' : '剧集'}</div>`}
+                    <div style="min-width:0;flex:1">
+                        <div style="font-size:0.8125rem;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(it.title)}</div>
+                        <div style="font-size:0.72rem;color:var(--text-muted)">${it.media_type === 'movie' ? '电影' : '剧集'} · ${escapeHtml(it.year || '-')} · ★${it.vote_average || '-'}</div>
+                        <div style="font-size:0.7rem;color:var(--text-muted);display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden">${escapeHtml(it.overview || it.original_title || '')}</div>
+                    </div>
+                </div>
+            `).join('');
+            resultsDiv.querySelectorAll('.tmdb-search-item').forEach(elItem => {
+                elItem.addEventListener('click', async () => {
+                    resultsDiv.querySelectorAll('.tmdb-search-item').forEach(x => x.classList.remove('selected'));
+                    elItem.classList.add('selected');
+                    const picked = items[Number(elItem.dataset.idx)];
+                    selectedItem = picked;
+                    document.getElementById('sub_title').value = picked.title || '';
+                    document.getElementById('sub_mtype').value = picked.media_type || 'tv';
+                    document.getElementById('sub_year').value = picked.year || '';
+                    toggleTvFields();
+                    try {
+                        const dRes = await getTmdbDetailForSubApi(picked.media_type, picked.tmdb_id);
+                        const det = dRes.detail || {};
+                        selectedDetail = det;
+                        if (det.english_title && det.english_title !== det.title) {
+                            document.getElementById('sub_en_title').value = det.english_title;
+                        }
+                        if (det.media_type === 'tv' && Array.isArray(det.seasons) && det.seasons.length) {
+                            seasonSel.innerHTML = det.seasons.map(s =>
+                                `<option value="${s.season_number}" data-eps="${s.episode_count}">${escapeHtml(s.name)} (S${String(s.season_number).padStart(2,'0')} · ${s.episode_count}集)</option>`
+                            ).join('');
+                            seasonSel.style.display = '';
+                            seasonInput.style.display = 'none';
+                            const lastS = det.seasons[det.seasons.length - 1];
+                            seasonSel.value = String(lastS.season_number);
+                            seasonInput.value = String(lastS.season_number);
+                            totalEpInput.value = String(lastS.episode_count || 0);
+                            seasonSel.onchange = () => {
+                                const opt = seasonSel.options[seasonSel.selectedIndex];
+                                seasonInput.value = seasonSel.value;
+                                totalEpInput.value = opt ? (opt.dataset.eps || '0') : '0';
+                            };
+                        } else {
+                            seasonSel.style.display = 'none';
+                            seasonInput.style.display = '';
+                        }
+                    } catch (_) {}
+                });
+            });
+        } catch (e) {
+            showToast('TMDB 搜索失败: ' + e.message, 'error');
+        } finally {
+            searchBtn.disabled = false;
+            searchBtn.textContent = '搜索 TMDB';
+        }
+    };
+    searchBtn.addEventListener('click', doTmdbSearch);
+    qInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); doTmdbSearch(); } });
+
+    previewBtn.addEventListener('click', async () => {
+        const q = (document.getElementById('sub_title').value || qInput.value || document.getElementById('sub_en_title').value || '').trim();
+        if (!q) { showToast('请先输入片名再预览站内资源', 'warning'); return; }
+        previewBtn.disabled = true;
+        previewBtn.textContent = '检索中...';
+        try {
+            const res = await searchSitePreviewForSubApi(q);
+            const rows = res.items || [];
+            previewBox.style.display = 'block';
+            if (!rows.length) {
+                previewBox.innerHTML = `<div style="font-size:0.8rem;color:var(--text-muted)">站点搜索「${escapeHtml(q)}」暂无结果（可尝试用英文名再搜一次）</div>`;
+            } else {
+                previewBox.innerHTML = `<div style="font-size:0.75rem;color:var(--text-muted);margin-bottom:6px">站点「${escapeHtml(q)}」搜到 ${rows.length} 条：</div>` +
+                    rows.slice(0, 15).map(r => `<div style="font-size:0.76rem;padding:4px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:8px">
+                        <span style="word-break:break-word">${escapeHtml(r.display_title || r.title)}</span>
+                        <span style="white-space:nowrap;color:var(--text-muted)">${r.size_gb}G · 种${r.seeders}${r.free ? ' · <span style="color:var(--green)">免费</span>' : ''}</span>
+                    </div>`).join('');
+            }
+        } catch (e) {
+            showToast('站内搜索失败: ' + e.message, 'error');
+        } finally {
+            previewBtn.disabled = false;
+            previewBtn.textContent = '站内搜种预览';
+        }
+    });
+
+    if (elConfirm) {
+        elConfirm.textContent = '确认添加订阅';
+        elConfirm.onclick = async () => {
+            const title = (document.getElementById('sub_title').value || '').trim();
+            if (!title) { showToast('请填写剧集或电影名称', 'warning'); return; }
+            const srcMeta = selectedDetail || selectedItem || {};
+            const payload = {
+                tmdb_id: srcMeta.tmdb_id || '',
+                media_type: document.getElementById('sub_mtype').value,
+                title,
+                original_title: srcMeta.original_title || '',
+                english_title: (document.getElementById('sub_en_title').value || '').trim(),
+                year: (document.getElementById('sub_year').value || '').trim(),
+                season: parseInt(document.getElementById('sub_season').value || '1', 10),
+                total_episode: parseInt(document.getElementById('sub_total_ep').value || '0', 10),
+                start_episode: parseInt(document.getElementById('sub_start_ep').value || '1', 10),
+                poster_path: srcMeta.poster_path || '',
+                overview: srcMeta.overview || '',
+                origin_country: srcMeta.origin_country || '',
+                original_language: srcMeta.original_language || '',
+                keywords: (document.getElementById('sub_keywords').value || '').trim(),
+                include_regex: (document.getElementById('sub_include').value || '').trim(),
+                exclude_regex: (document.getElementById('sub_exclude').value || '').trim(),
+                wash_mode: document.getElementById('sub_wash_mode').value,
+                immediate_upload: document.getElementById('sub_immediate').checked,
+                free_only: document.getElementById('sub_free_only').checked,
+                skip_emya_dup: document.getElementById('sub_skip_emya').checked,
+                run_now: document.getElementById('sub_run_now').checked,
+            };
+            try {
+                const res = await createSubscriptionApi(payload);
+                if (modalBox) modalBox.classList.remove('modal-lg');
+                hideModal();
+                const sr = res.search_result;
+                showToast(
+                    sr ? `已添加订阅，站内匹配 ${sr.matched ?? 0} / 下发 ${sr.admitted ?? 0}` : '已添加订阅',
+                    'success'
+                );
+                await loadSubscriptions();
+            } catch (e) {
+                showToast('添加失败: ' + e.message, 'error');
+            }
+        };
+    }
+    showModal();
+}
+
+function showEditSubscriptionModal(subId) {
+    const sub = (state.subItems || []).find(x => x.id === Number(subId));
+    if (!sub) return;
+    const elTitle = document.getElementById('modalTitle');
+    const elBody = document.getElementById('modalBody');
+    const elFooter = document.getElementById('modalFooter');
+    const elConfirm = document.getElementById('modalConfirmBtn');
+    const elCancel = document.getElementById('modalCancelBtn');
+    const modalBox = document.querySelector('#modalOverlay .modal');
+    if (modalBox) modalBox.classList.add('modal-lg');
+
+    if (elTitle) elTitle.textContent = `编辑订阅 · ${sub.title}`;
+    if (elCancel) { elCancel.style.display = ''; elCancel.onclick = () => { if (modalBox) modalBox.classList.remove('modal-lg'); hideModal(); }; }
+    if (elFooter) elFooter.style.display = 'flex';
+
+    if (elBody) {
+        elBody.innerHTML = `<div class="sub-form-grid">
+            <div><label class="form-label">剧名 / 片名</label><input id="es_title" class="form-input" value="${escapeHtml(sub.title)}"></div>
+            <div><label class="form-label">英文名 / 别名</label><input id="es_en" class="form-input" value="${escapeHtml(sub.english_title || '')}"></div>
+            <div><label class="form-label">季号</label><input id="es_season" type="number" min="1" class="form-input" value="${sub.season || 1}"></div>
+            <div><label class="form-label">总集数（0=持续追更）</label><input id="es_total" type="number" min="0" class="form-input" value="${sub.total_episode || 0}"></div>
+            <div><label class="form-label">起始集数</label><input id="es_start" type="number" min="1" class="form-input" value="${sub.start_episode || 1}"></div>
+            <div><label class="form-label">状态</label>
+                <select id="es_state" class="form-input">
+                    <option value="R" ${sub.state === 'R' ? 'selected' : ''}>订阅中 (R)</option>
+                    <option value="S" ${sub.state === 'S' ? 'selected' : ''}>已暂停 (S)</option>
+                    <option value="C" ${sub.state === 'C' ? 'selected' : ''}>已完成 (C)</option>
+                </select>
+            </div>
+            <div><label class="form-label">洗码策略</label>
+                <select id="es_wash" class="form-input">
+                    <option value="auto" ${sub.wash_mode === 'auto' ? 'selected' : ''}>自动（国产剧自动洗码）</option>
+                    <option value="force" ${sub.wash_mode === 'force' ? 'selected' : ''}>强制洗码</option>
+                    <option value="none" ${sub.wash_mode === 'none' ? 'selected' : ''}>不洗码</option>
+                </select>
+            </div>
+            <div><label class="form-label">额外关键词</label><input id="es_kw" class="form-input" value="${escapeHtml(sub.keywords || '')}"></div>
+            <div><label class="form-label">包含正则</label><input id="es_inc" class="form-input" value="${escapeHtml(sub.include_regex || '')}"></div>
+            <div><label class="form-label">排除正则</label><input id="es_exc" class="form-input" value="${escapeHtml(sub.exclude_regex || '')}"></div>
+            <div style="grid-column:1/-1"><label class="form-label">已追集数（逗号分隔，清空可重追）</label><input id="es_eps" class="form-input" value="${escapeHtml((sub.downloaded_episodes || []).join(','))}"></div>
+            <div style="grid-column:1/-1;display:flex;gap:16px;flex-wrap:wrap">
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                    <input id="es_imm" type="checkbox" ${sub.immediate_upload ? 'checked' : ''}> 命中即立即上传
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                    <input id="es_free" type="checkbox" ${sub.free_only ? 'checked' : ''}> 仅限免费种
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:0.8125rem;cursor:pointer">
+                    <input id="es_skip_emya" type="checkbox" ${sub.skip_emya_dup ? 'checked' : ''}> Emya已有时跳过
+                </label>
+            </div>
+        </div>`;
+    }
+
+    if (elConfirm) {
+        elConfirm.textContent = '保存修改';
+        elConfirm.onclick = async () => {
+            const epsRaw = (document.getElementById('es_eps').value || '').trim();
+            const epsArr = epsRaw
+                ? epsRaw.split(/[,，\s]+/).map(x => parseInt(x, 10)).filter(n => !isNaN(n) && n > 0)
+                : [];
+            const payload = {
+                title: (document.getElementById('es_title').value || '').trim(),
+                english_title: (document.getElementById('es_en').value || '').trim(),
+                season: parseInt(document.getElementById('es_season').value || '1', 10),
+                total_episode: parseInt(document.getElementById('es_total').value || '0', 10),
+                start_episode: parseInt(document.getElementById('es_start').value || '1', 10),
+                state: document.getElementById('es_state').value,
+                wash_mode: document.getElementById('es_wash').value,
+                keywords: (document.getElementById('es_kw').value || '').trim(),
+                include_regex: (document.getElementById('es_inc').value || '').trim(),
+                exclude_regex: (document.getElementById('es_exc').value || '').trim(),
+                downloaded_episodes: epsArr,
+                immediate_upload: document.getElementById('es_imm').checked,
+                free_only: document.getElementById('es_free').checked,
+                skip_emya_dup: document.getElementById('es_skip_emya').checked,
+            };
+            try {
+                await updateSubscriptionApi(subId, payload);
+                if (modalBox) modalBox.classList.remove('modal-lg');
+                hideModal();
+                showToast('订阅配置已更新', 'success');
+                await loadSubscriptions();
+            } catch (e) {
+                showToast('保存失败: ' + e.message, 'error');
+            }
+        };
+    }
+    showModal();
+}
+
