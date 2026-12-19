@@ -20,6 +20,13 @@ class QBittorrentMonitor(DownloaderMonitor):
     Monitor for qBittorrent downloader.
     """
 
+    _SUBTITLE_EXTS = (".srt", ".ass", ".ssa", ".sub", ".vtt")
+
+    @classmethod
+    def _is_video_filename(cls, file_name: str, supported_extensions) -> bool:
+        low = str(file_name or "").lower()
+        return low.endswith(supported_extensions) and not low.endswith(cls._SUBTITLE_EXTS)
+
     def __init__(
         self,
         callback: Callable[[str], None],
@@ -50,6 +57,7 @@ class QBittorrentMonitor(DownloaderMonitor):
         self._processed_torrents = set()  # 存储已处理的种子哈希，避免重复处理
         self._processed_files = set()  # 存储已处理的文件路径，避免重复回调同一文件
         self._upload_completed_files = set()  # 存储真正上传完成的文件路径，用于判定是否可删种子
+        self._file_tags_map = {}  # file_path -> qB 种子标签（供订阅直传/洗码策略读取）
     
     def _apply_path_mapping(self, file_path: str) -> str:
         """
@@ -188,20 +196,26 @@ class QBittorrentMonitor(DownloaderMonitor):
 
             for f in all_files:
                 f_name = f["name"]
-                # 检查是否是视频文件
-                if f_name.lower().endswith(self.supported_extensions):
+                # 检查是否是视频文件（排除字幕，避免影响多文件包删种判定）
+                if self._is_video_filename(f_name, self.supported_extensions):
                     f_full_path = str(
                         Path(os.path.join(target_torrent.get("save_path", ""), f_name))
                     )
 
-                    # 检查文件是否实际存在（区分"未下载"和"未处理"）
-                    if not os.path.exists(f_full_path):
+                    # 检查文件是否实际存在（区分"未下载"和"未处理"）——
+                    # save_path 是下载器视角路径，须映射到本地后再检查
+                    local_f_path = self._apply_path_mapping(f_full_path)
+                    if not os.path.exists(local_f_path):
                         # 文件未下载，跳过检查
                         continue
 
-                    # 检查该文件是否已上传完成
+                    # 检查该文件是否已上传完成（兼容下载器视角与本地视角两种路径域）
                     norm_f_full = os.path.normpath(f_full_path).lower()
-                    if norm_f_full not in self._upload_completed_files:
+                    norm_f_local = os.path.normpath(local_f_path).lower()
+                    if (
+                        norm_f_full not in self._upload_completed_files
+                        and norm_f_local not in self._upload_completed_files
+                    ):
                         remaining_videos.append(f_name)
 
             if remaining_videos:
@@ -209,6 +223,20 @@ class QBittorrentMonitor(DownloaderMonitor):
                     f"种子 {torrent_hash} 仍有 {len(remaining_videos)} 个视频未处理完毕，将种子暂时保留在下载器中。剩余: {remaining_videos[:2]}..."
                 )
                 return False  # 返回 False，外层处理器将不会打印"已从下载器中删除"
+
+            # 所有视频都已上传处理完毕：若是订阅池种子且未达最低保种时长，则转入保种阶段暂不删文件
+            if self._is_picker_managed(target_torrent):
+                min_seed_h = self._get_picker_min_seed_hours()
+                if min_seed_h > 0:
+                    base_ts = float(target_torrent.get("completion_on") or target_torrent.get("added_on") or 0)
+                    seed_age_h = ((time.time() - base_ts) / 3600.0) if base_ts > 0 else 0.0
+                    if seed_age_h < min_seed_h:
+                        self._mark_picker_seeding(torrent_hash)
+                        self._processed_torrents.add(torrent_hash)
+                        logger.info(
+                            f"🌱 种子视频已全部上传，保留挂机做种 ({seed_age_h:.1f}h / {min_seed_h:.1f}h): {target_torrent.get('name')} ({torrent_hash})"
+                        )
+                        return False
 
             # 所有视频都已处理，执行删除
             delete_url = f"{self.rpc_url}/torrents/delete"
@@ -281,6 +309,7 @@ class QBittorrentMonitor(DownloaderMonitor):
 
             torrent_hash = target_torrent["hash"]
             torrent_name = target_torrent.get("name", "")
+            self._upload_completed_files.add(norm_input_path)
 
             # 检查种子内是否还有其他待处理的视频文件
             all_files = self._get_torrent_files(torrent_hash)
@@ -288,25 +317,24 @@ class QBittorrentMonitor(DownloaderMonitor):
 
             for f in all_files:
                 f_name = f["name"]
-                if f_name.lower().endswith(self.supported_extensions):
+                if self._is_video_filename(f_name, self.supported_extensions):
                     f_full_path = str(
                         Path(os.path.join(target_torrent.get("save_path", ""), f_name))
                     )
 
-                    # 检查文件是否实际存在（区分"未下载"和"未处理"）
-                    if not os.path.exists(f_full_path):
+                    # save_path 是下载器视角路径，须映射到本地后再检查存在性
+                    local_f_path = self._apply_path_mapping(f_full_path)
+                    if not os.path.exists(local_f_path):
                         # 文件未下载，跳过检查
                         continue
 
-                    if f_full_path not in self._processed_files:
-                        norm_f_full = os.path.normpath(f_full_path).lower()
-                        is_processed = False
-                        for p_file in self._processed_files:
-                            if os.path.normpath(p_file).lower() == norm_f_full:
-                                is_processed = True
-                                break
-                        if not is_processed:
-                            remaining_videos.append(f_name)
+                    norm_f_full = os.path.normpath(f_full_path).lower()
+                    norm_f_local = os.path.normpath(local_f_path).lower()
+                    if (
+                        norm_f_full not in self._upload_completed_files
+                        and norm_f_local not in self._upload_completed_files
+                    ):
+                        remaining_videos.append(f_name)
 
             # 如果还有其他视频待处理，不能强制删除整个种子
             if remaining_videos:
@@ -397,6 +425,127 @@ class QBittorrentMonitor(DownloaderMonitor):
             logger.error(f"暂停种子时发生错误: {e}")
             return False
 
+    @staticmethod
+    def _parse_tags(torrent: dict) -> list:
+        rt = torrent.get("tags") or []
+        if isinstance(rt, str):
+            return [x.strip() for x in rt.split(",") if x.strip()]
+        return [str(x).strip() for x in rt if str(x).strip()]
+
+    @staticmethod
+    def _get_picker_min_seed_hours() -> float:
+        try:
+            from ..rss_picker import get_rss_picker
+            svc = get_rss_picker()
+            if svc is not None and hasattr(svc, "min_seed_hours"):
+                return max(0.0, float(svc.min_seed_hours or 0.0))
+        except Exception:
+            pass
+        try:
+            import configparser
+            for p in ("/app/config.ini", "/app/data/config.ini", "config.ini", "data/config.ini"):
+                if Path(p).is_file():
+                    cp = configparser.ConfigParser()
+                    cp.read(p, encoding="utf-8")
+                    if cp.has_option("rss_picker", "min_seed_hours"):
+                        return max(0.0, float(cp.get("rss_picker", "min_seed_hours") or 0.0))
+                    break
+        except Exception:
+            pass
+        return 0.0
+
+    @staticmethod
+    def _update_picker_candidate_state(torrent_hash: str, verdict: str, reason: str) -> None:
+        """同步更新 rss_picker.db 中对应哈希的候选状态。"""
+        try:
+            import sqlite3
+            from contextlib import closing
+            from datetime import datetime, timezone, timedelta
+
+            rp_db = Path("/app/data/rss_picker/rss_picker.db")
+            if not rp_db.is_file():
+                rp_db = Path("data/rss_picker/rss_picker.db")
+            if rp_db.is_file():
+                tz8 = timezone(timedelta(hours=8))
+                iso_now = datetime.now(tz8).isoformat()
+                with closing(sqlite3.connect(str(rp_db), timeout=5)) as db:
+                    db.execute(
+                        "UPDATE candidates SET verdict=?, reason=?, decided_at=? WHERE LOWER(qb_hash)=?",
+                        (verdict, reason, iso_now, torrent_hash.lower()),
+                    )
+                    try:
+                        db.execute(
+                            "UPDATE subscription_hits SET status=? WHERE LOWER(qb_hash)=?",
+                            (verdict, torrent_hash.lower()),
+                        )
+                    except Exception:
+                        pass
+                    db.commit()
+        except Exception as e:
+            logger.debug(f"更新 candidates 状态失败 ({verdict}/{reason}): {e}")
+
+    def _mark_picker_seeding(self, torrent_hash: str) -> None:
+        try:
+            self.session.post(
+                f"{self.rpc_url}/torrents/removeTags",
+                data={"hashes": torrent_hash, "tags": "picker-ready"},
+                timeout=15,
+            )
+            self.session.post(
+                f"{self.rpc_url}/torrents/addTags",
+                data={"hashes": torrent_hash, "tags": "picker-seeding"},
+                timeout=15,
+            )
+        except Exception as e:
+            logger.warning(f"标记 picker-seeding 标签失败 ({torrent_hash[:8]}): {e}")
+        self._update_picker_candidate_state(torrent_hash, "seeding", "uploaded_seeding")
+
+    def _cleanup_empty_picker_torrent(self, torrent: dict) -> bool:
+        """清理 rss_pool 中不含任何可上传视频文件（如 BDMV/ISO 原盘）的已完成种子。"""
+        torrent_hash = torrent["hash"]
+        torrent_name = torrent.get("name", "unknown")
+        min_seed_h = self._get_picker_min_seed_hours()
+        if min_seed_h > 0:
+            base_ts = float(torrent.get("completion_on") or torrent.get("added_on") or 0)
+            seed_age_h = ((time.time() - base_ts) / 3600.0) if base_ts > 0 else 0.0
+            if seed_age_h < min_seed_h:
+                self._mark_picker_seeding(torrent_hash)
+                logger.info(
+                    f"[picker] 种子无支持视频文件，保留保种后清理 ({seed_age_h:.1f}h / {min_seed_h:.1f}h): {torrent_name}"
+                )
+                return True
+        try:
+            resp = self.session.post(
+                f"{self.rpc_url}/torrents/delete",
+                data={"hashes": torrent_hash, "deleteFiles": "true"},
+                timeout=30,
+            )
+            if resp.status_code == 200:
+                self._update_picker_candidate_state(torrent_hash, "eliminated", "no_supported_videos")
+                logger.info(f"[picker] 种子无支持视频文件（如原盘 BDMV），已自动清理释空: {torrent_name} ({torrent_hash})")
+                return True
+            logger.warning(f"[picker] 删除无视频文件种子失败: {torrent_hash}, 状态码: {resp.status_code}")
+        except Exception as e:
+            logger.warning(f"[picker] 清理无视频文件种子异常 ({torrent_hash[:8]}): {e}")
+        return False
+
+    @classmethod
+    def _is_picker_managed(cls, torrent: dict) -> bool:
+        tags = cls._parse_tags(torrent)
+        if any(t == "picker" or t.startswith("picker-") for t in tags):
+            return True
+        sp = str(torrent.get("save_path") or "").rstrip("/")
+        pool_paths = ["/downloads/rss_pool"]
+        try:
+            from ..rss_picker import get_rss_picker
+
+            svc = get_rss_picker()
+            if svc is not None and getattr(svc, "save_path", ""):
+                pool_paths.append(str(svc.save_path).rstrip("/"))
+        except Exception:
+            pass
+        return any(sp == p or sp.startswith(p + "/") for p in pool_paths if p)
+
     def _monitor_loop(self):
         """
         Main monitoring loop for qBittorrent.
@@ -422,6 +571,7 @@ class QBittorrentMonitor(DownloaderMonitor):
                     torrent_hash = torrent["hash"]
                     torrent_name = torrent.get("name", "unknown")
                     torrent_progress = torrent.get("progress", 0)
+                    _picker_managed = self._is_picker_managed(torrent)
 
                     # 1. 核心改进：跳过已处理完毕的种子，极大提升大种子库处理性能
                     if torrent_hash in self._processed_torrents:
@@ -432,6 +582,26 @@ class QBittorrentMonitor(DownloaderMonitor):
                     if torrent_progress < 1:
                         logger.debug(f"Skip incomplete torrent: {torrent_name} (progress: {torrent_progress:.2%})")
                         continue
+
+                    # RSS 订阅池门控：对比观察（picker-hold）/ 保种（picker-seeding）/
+                    # 等秒传（picker-wait-<ts> 未到期）的种子暂不接管上传
+                    _parsed_tags = self._parse_tags(torrent)
+                    if "picker-hold" in _parsed_tags or "picker-seeding" in _parsed_tags:
+                        logger.debug("picker hold/seeding: defer '%s'", torrent_name[:40])
+                        continue
+                    _wait_tag = next(
+                        (_tg for _tg in _parsed_tags if _tg.startswith("picker-wait-")), None
+                    )
+                    if _wait_tag:
+                        try:
+                            _wts = int(_wait_tag.split("-")[-1])
+                            if time.time() < _wts:
+                                logger.debug(
+                                    "picker gate: defer '%s' until %d", torrent_name[:40], _wts
+                                )
+                                continue
+                        except ValueError:
+                            pass
 
                     logger.info(f"Processing completed torrent: {torrent_name} ({torrent_hash})")
 
@@ -449,10 +619,12 @@ class QBittorrentMonitor(DownloaderMonitor):
 
                     # 记录种子是否完全处理完毕
                     torrent_fully_processed = True
+                    supported_video_count = 0
 
                     for file in files:
                         file_name = file["name"]
-                        if file_name.lower().endswith(self.supported_extensions):
+                        if self._is_video_filename(file_name, self.supported_extensions):
+                            supported_video_count += 1
                             # 构建完整的文件路径
                             raw_file_path = str(Path(os.path.join(save_path, file_name)))
                             
@@ -474,6 +646,11 @@ class QBittorrentMonitor(DownloaderMonitor):
                             logger.info(
                                 f"qBittorrent: Detected completed video file: {file_path}"
                             )
+                            # 记录种子标签供上传/洗码环节读取订阅策略
+                            try:
+                                self._file_tags_map[file_path] = list(_parsed_tags)
+                            except Exception:
+                                pass
                             # 调用回调处理文件
                             try:
                                 # 回调返回 True 表示成功处理，False 表示跳过（需要重试）
@@ -502,6 +679,10 @@ class QBittorrentMonitor(DownloaderMonitor):
                         torrent_fully_processed
                         and torrent_hash not in self._processed_torrents
                     ):
+                        # 订阅池种子无可上传视频（如 BDMV/ISO 原盘）时自动清理释空
+                        if _picker_managed and supported_video_count == 0:
+                            if not self._cleanup_empty_picker_torrent(torrent):
+                                continue
                         self._processed_torrents.add(torrent_hash)
                         logger.info(
                             f"Marked torrent as fully processed: {torrent_hash}"

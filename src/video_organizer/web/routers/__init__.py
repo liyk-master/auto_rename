@@ -10,6 +10,8 @@ from .apikeys import router as apikeys_router
 from .strm import router as strm_router
 from .organize import router as organize_router
 from .recycle import router as recycle_router
+from .rss_picker import router as rss_picker_router
+from .subscriptions import router as subscriptions_router
 
 __all__ = [
     "config_router",
@@ -22,4 +24,6 @@ __all__ = [
     "strm_router",
     "organize_router",
     "recycle_router",
+    "rss_picker_router",
+    "subscriptions_router",
 ]

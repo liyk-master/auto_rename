@@ -99,7 +99,8 @@
   - `auth.py` — HMAC-SHA256 令牌（非标准 JWT，默认 7 天过期，服务重启全部失效）
     + PBKDF2 密码哈希 + `X-API-Key` 认证（sha256 哈希存库）
   - `routers/` — `auth.py`, `apikeys.py`, `config.py`, `tasks.py`, `logs.py`,
-    `manual.py`, `downloaders.py`, `strm.py`, `organize.py`, `recycle.py`；
+    `manual.py`, `downloaders.py`, `strm.py`, `organize.py`, `recycle.py`,
+    `rss_picker.py`, `subscriptions.py`（均 `require_admin`）；
     `strm.py` 的 123 秒传代理会先建临时文件再取直链，**所有提前返回路径**都必须走
     `_p123_trash_temp()` 清理（已重试一次并校 code），否则文件残留在网盘目录里；
     秒传响应的两个 FileId 语义不同（见 `_p123_collect_trash_ids` 注释）：取直链要
@@ -194,6 +195,22 @@
   - `notify_telegram` — 结果推 `[telegram]`、`max_items` — 统计时最多遍历的条目数
   - 策略固定为「清空回收站」（不可恢复），未做按天数/个数删除；调度器在 `main.py:
     initialize_recycle_cleaner()` 创建并 `set_cleaner()` 注册为全局单例，未启用时也注册（供 Web 手动触发）
+- **RSS 洗版订阅池 + 影视订阅** (`[rss_picker]`，默认 `enabled = False`):
+  - `core/rss_picker/engine.py` 轮询 NexusPHP 风格 PT 站点列表页（`site_base_url` +
+    `cookie`/`passkey` 均为用户自备凭据，默认空、不抓取）：免费新种先入 qBittorrent
+    缓冲池（`save_path`，标签 `picker`/`picker-hold`）做种对比，同剧同集多版本在
+    `compare_window_hours` 到期后只留画质冠军出池上传、其余删种删文件；国产剧洗码
+    直传 139，外剧/动漫打 `picker-wait-<ts>` 延迟等 139 秒传，池达
+    `pool_high_watermark_pct` 按 FIFO 唤醒。`subscriptions.py` 按 TMDB 条目追更搜种，
+    命中打 `picker-wash`/`picker-nowash`/`picker-bypass-emya` 标签控制洗码与查重。
+  - qB 监控门控：`picker-hold`/`picker-seeding`/未到期 `picker-wait-*` 的种子不接管
+    上传；无可上传视频的池内种子（BDMV/ISO）自动清理。状态库
+    `data/rss_picker/rss_picker.db`（candidates/locked_groups/ledger/subscriptions）。
+  - API：`/api/rss-picker/*`、`/api/subscriptions/*`（管理员）；调度器在 `main.py:
+    initialize_rss_picker()` 创建，未启用时也注册单例供 Web 手动触发。
+  - 洗码白名单 `[hash_wash] only_languages/only_media_types/exclude_genres`
+    （默认全空 = 不限制，任一项非空即生效；如仅国产剧洗码、动漫跳过）；
+    `[processing] resolution_dedup`（默认 False）上传前逐集查 Emya 已有更优版则跳过。
 - **LLM 兜底识别配置** (`[llm_fallback]`):
   - `enabled`、`max_concurrent` — 真正发 LLM 请求的并发槽数
   - `llm_wait_timeout` — 默认 60（秒），同时用作「排队等并发槽」与「等待在途同类请求」的上限

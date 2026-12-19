@@ -116,6 +116,8 @@ DEFAULT_CONFIG = {
         "ignore_patterns": [],
         "upload_targets": "emos",
         "max_upload_workers": 3,  # 并行上传工作线程数
+        # 上传前逐集查重：Emya 已有同级/更优版本时跳过上传（默认关闭）
+        "resolution_dedup": False,
     },
     "hash_wash": {
         # 是否启用洗码（改动文件内容使哈希变化，绕过网盘秒传/去重）
@@ -130,6 +132,53 @@ DEFAULT_CONFIG = {
         "temp_dir": "data/hash_wash",
         # 调试用：保留洗码后的临时副本不删除
         "keep_washed": False,
+        # 洗码白名单过滤（逗号分隔，空=不限制；如 only_languages=zh 只洗国产剧）
+        "only_languages": "",
+        "only_media_types": "",
+        "exclude_genres": "",
+    },
+    "rss_picker": {
+        # RSS 洗版订阅池 + 影视订阅（默认关闭，不改变现有行为）
+        "enabled": False,
+        "dry_run": False,
+        # NexusPHP 风格 PT 站点地址，如 https://pt.example.com（空=不抓取）
+        "site_base_url": "",
+        "poll_interval_min": 10,
+        "pages": 8,
+        "pre_compare_wait_hours": 0.5,
+        "compare_window_hours": 6.0,
+        "max_torrent_size_gb": 15.0,
+        "max_tv_size_gb": 35.0,
+        "max_movie_webdl_gb": 20.0,
+        "exclude_bad_formats": True,
+        "min_free_left_hours": 0.5,
+        "max_partial_pack_gb": 150.0,
+        "solo_excluded_delay_hours": 12.0,
+        "min_seeders": 1,
+        "exclude_groups": "",
+        "pool_cap_gb": 100.0,
+        "disk_reserve_gb": 15.0,
+        "daily_download_budget_gb": 700.0,
+        "domestic_prefer": "best",
+        "domestic_delay_hours": 0.0,
+        "foreign_delay_hours": 0.0,
+        "rapid_probe_interval_hours": 0.0,
+        "rapid_pressure_max_probes": 8,
+        "pool_high_watermark_pct": 85.0,
+        "min_rapid_wait_hours": 0.0,
+        "comparing_pool_max_pct": 95.0,
+        "min_seed_hours": 0.0,
+        "foreign_hot_min_snatched": 5,
+        "foreign_hot_delay_hours": 0.0,
+        "pending_expire_hours": 48.0,
+        "emya_dedup_enabled": True,
+        "emya_api_url": "",
+        "emya_api_key": "",
+        "stall_abort_hours": 1.5,
+        "min_dl_speed_kbps": 100.0,
+        "save_path": "/downloads/rss_pool",
+        "passkey": "",
+        "cookie": "",
     },
     "logging": {
         "log_level": "INFO",

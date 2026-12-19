@@ -430,6 +430,28 @@ def initialize_recycle_cleaner(
         return None
 
 
+def initialize_rss_picker(
+    config: Dict[str, Any], video_handler: Optional[Any] = None
+) -> Optional[Any]:
+    """初始化并启动集成版 RSS 订阅与 100G 对比延迟秒传池服务"""
+    app_logger = get_logger(__name__)
+    try:
+        from .core.rss_picker import RssPickerService, set_rss_picker
+
+        picker = RssPickerService(config, video_handler=video_handler)
+        set_rss_picker(picker)
+        if picker.start():
+            cli_output.print_info(
+                f"RSS 订阅池已启用：每 {picker.poll_interval_min} 分钟轮询，"
+                f"池上限 {picker.pool_cap_gb:.0f}G，对比窗 {picker.compare_window_hours:.1f}h，"
+                f"秒传延迟 {picker.foreign_delay_hours:.0f}h"
+            )
+        return picker
+    except Exception as e:
+        app_logger.warning(f"初始化 RSS 订阅池失败: {e}")
+        return None
+
+
 def start_web_server(
     host: str,
     port: int,
@@ -749,6 +771,7 @@ def main() -> None:
 
             # 初始化回收站定时清理器（仅 Web 模式下也需要能手动/定时清理）
             recycle_cleaner = initialize_recycle_cleaner(config)
+            rss_picker = initialize_rss_picker(config)
 
             # 启动 Web 服务（主线程运行）
             try:
@@ -777,6 +800,8 @@ def main() -> None:
             finally:
                 if recycle_cleaner:
                     recycle_cleaner.stop()
+                if rss_picker:
+                    rss_picker.stop()
             sys.exit(0)
 
         # 初始化监控器
@@ -787,6 +812,9 @@ def main() -> None:
 
         # 初始化回收站定时清理器（复用监控器已登录的云盘客户端）
         recycle_cleaner = initialize_recycle_cleaner(
+            config, getattr(monitor, "event_handler", None)
+        )
+        rss_picker = initialize_rss_picker(
             config, getattr(monitor, "event_handler", None)
         )
 
@@ -888,6 +916,14 @@ def main() -> None:
                     logger.info("回收站定时清理器已停止")
                 except Exception as e:
                     logger.warning(f"停止回收站清理器时出错: {e}")
+
+            # 停止 RSS 订阅池调度器
+            if rss_picker:
+                try:
+                    rss_picker.stop()
+                    logger.info("RSS 订阅池调度器已停止")
+                except Exception as e:
+                    logger.warning(f"停止 RSS 订阅池调度器时出错: {e}")
 
     except ValueError as e:
         # 处理配置验证错误

@@ -128,6 +128,19 @@
                 </svg>
                 <span>下载器</span>
             </a>
+            <a class="nav-item" data-page="rss_picker">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/>
+                    <circle cx="5" cy="19" r="1.5"/>
+                </svg>
+                <span>RSS 洗版订阅池</span>
+            </a>
+            <a class="nav-item" data-page="subscriptions">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/>
+                </svg>
+                <span>影视订阅</span>
+            </a>
             <a class="nav-item" data-page="organize">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                     <path d="M22 19a2 2 0 01-2 2H4a2 2 0 01-2-2V5a2 2 0 012-2h5l2 3h9a2 2 0 012 2z"/>
@@ -601,6 +614,188 @@
                         </table>
                     </div>
                     <div id="recycleLastResult" style="margin-top:12px;font-size:0.8125rem;color:var(--text-muted)"></div>
+                </div>
+            </div>
+
+            <!-- RSS 订阅池 -->
+            <div id="page-rss_picker" class="page">
+                <div class="page-header" style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px">
+                    <div>
+                        <h1 class="page-title">RSS 订阅池</h1>
+                        <p class="page-subtitle" id="rssSubtitleLine">先下载后对比（做种缓冲池 · 国产剧洗码直传 · 外剧/动漫延迟等 139 秒传）</p>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <span class="badge" id="rssStatusBadge">加载中...</span>
+                        <button class="btn btn-secondary btn-sm" id="rssConfigBtn">策略 &amp; Cookie 设置</button>
+                        <button class="btn btn-secondary btn-sm" id="rssRefreshBtn">刷新</button>
+                        <button class="btn btn-primary btn-sm" id="rssRunNowBtn">立即执行一轮</button>
+                    </div>
+                </div>
+
+                <div class="stats-grid">
+                    <div class="stat-card queue"><div class="stat-label">缓冲池占用 / 上限</div><div class="stat-value" id="rss-stat-pool" style="font-size:1.35rem">0 / —G</div></div>
+                    <div class="stat-card processing"><div class="stat-label">对比观察中（多版本）</div><div class="stat-value" id="rss-stat-comparing">0</div></div>
+                    <div class="stat-card completed"><div class="stat-label">等秒传做种中</div><div class="stat-value" id="rss-stat-rapid">0</div></div>
+                    <div class="stat-card" style="--stat-c:var(--accent)" title="已锁定冠军组数 / 今日 qBittorrent 缓冲池下载入池总量（非上传量）"><div class="stat-label">已锁定组 / 今日下载入池</div><div class="stat-value" id="rss-stat-locked" style="font-size:1.35rem">0 / 0G</div></div>
+                    <div class="stat-card completed" title="仅统计 139 云盘实际完成分片上传的物理流量，不含秒传与云端已存在跳过"><div class="stat-label">今日真实上传（不含秒传）</div><div class="stat-value" id="rss-stat-upload" style="font-size:1.35rem">0G (0)</div></div>
+                </div>
+
+                <div class="card" style="margin-bottom:16px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">
+                        <div id="rssMeterTitle" style="font-size:0.875rem;font-weight:600">本地缓冲池容量水位</div>
+                        <div id="rssStrategyLine" style="font-size:0.8125rem;color:var(--text-muted)">—</div>
+                    </div>
+                    <div style="width:100%;height:8px;background:var(--bg-tertiary);border-radius:99px;overflow:hidden">
+                        <div id="rssPoolProgressBar" style="height:100%;width:0%;background:var(--accent);transition:width 0.3s ease"></div>
+                    </div>
+                    <div id="rssLastRunLine" style="margin-top:8px;font-size:0.8125rem;color:var(--text-muted)">—</div>
+                    <div id="rssUploadHistoryLine" style="margin-top:4px;font-size:0.8125rem;color:var(--text-muted)">—</div>
+                </div>
+
+                <div class="tabs" id="rssSubTabs">
+                    <div class="tab active" id="rssPoolTab" data-tab="pool">缓冲池实时监控</div>
+                    <div class="tab" data-tab="candidates">候选库与淘汰记录</div>
+                </div>
+
+                <div class="card" id="rssPoolCard">
+                    <div class="card-header" style="flex-wrap:wrap;gap:8px">
+                        <div style="display:flex;align-items:center;gap:10px">
+                            <h3 class="card-title">池内任务（做种 · 对比 · 等秒传）</h3>
+                            <span class="badge" id="rssPoolCountText">共 0 项</span>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                            <select id="rssPoolStageFilter" class="form-input" style="height:30px;width:auto;font-size:0.8125rem">
+                                <option value="">全部阶段</option>
+                                <option value="downloading">正在下载</option>
+                                <option value="comparing">对比观察中</option>
+                                <option value="rapid_wait">等秒传做种</option>
+                                <option value="ready">待上传入库</option>
+                                <option value="manual">8086 手动任务</option>
+                                <option value="seeding">已上传保种</option>
+                                <option value="queued">排队中</option>
+                            </select>
+                            <input type="text" id="rssPoolSearchInput" class="form-input" placeholder="过滤池内片名..." style="height:30px;width:180px;font-size:0.8125rem">
+                        </div>
+                    </div>
+                    <div class="table-container">
+                        <table class="rss-table">
+                            <colgroup>
+                                <col style="width:33%">
+                                <col style="width:12%">
+                                <col style="width:13%">
+                                <col style="width:13%">
+                                <col style="width:12%">
+                                <col style="width:8%">
+                                <col style="width:9%">
+                            </colgroup>
+                            <thead>
+                                <tr>
+                                    <th>片名 / 分组键</th>
+                                    <th>分类策略</th>
+                                    <th>池内阶段</th>
+                                    <th>进度 / 体积</th>
+                                    <th>速率 / 做种</th>
+                                    <th>评分 / 分享率</th>
+                                    <th>操作</th>
+                                </tr>
+                            </thead>
+                            <tbody id="rssPoolTableBody">
+                                <tr><td colspan="7"><div class="empty-state"><p>加载中...</p></div></td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                </div>
+
+                <div class="card" id="rssCandidatesCard" style="display:none">
+                    <div class="card-header" style="flex-wrap:wrap;gap:8px">
+                        <h3 class="card-title">候选库记录</h3>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                            <select id="rssCandVerdictFilter" class="form-input" style="height:32px;width:auto;font-size:0.8125rem">
+                                <option value="">全部状态</option>
+                                <option value="comparing">对比观察中</option>
+                                <option value="rapid_wait">等秒传做种</option>
+                                <option value="ready">已唤醒待上传</option>
+                                <option value="done">已上传完结</option>
+                                <option value="eliminated">对比已淘汰</option>
+                                <option value="stalled">死种已清理</option>
+                                <option value="skip">已跳过</option>
+                                <option value="pending">待入池</option>
+                            </select>
+                            <input type="text" id="rssCandSearchInput" class="form-input" placeholder="搜索片名 / 分组..." style="height:32px;width:190px;font-size:0.8125rem">
+                            <button class="btn btn-secondary btn-sm" id="rssCandSearchBtn">筛选</button>
+                        </div>
+                    </div>
+                    <div class="table-container">
+                        <table class="rss-table">
+                            <colgroup>
+                                <col style="width:7%">
+                                <col style="width:37%">
+                                <col style="width:16%">
+                                <col style="width:12%">
+                                <col style="width:14%">
+                                <col style="width:14%">
+                            </colgroup>
+                            <thead>
+                                <tr>
+                                    <th>ID</th>
+                                    <th>标题 / 分组键</th>
+                                    <th>分类 / 体积</th>
+                                    <th>做种 / 评分</th>
+                                    <th>状态 / 原因</th>
+                                    <th>发布时间</th>
+                                </tr>
+                            </thead>
+                            <tbody id="rssCandTableBody">
+                                <tr><td colspan="6"><div class="empty-state"><p>加载中...</p></div></td></tr>
+                            </tbody>
+                        </table>
+                    </div>
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-top:12px">
+                        <span id="rssCandPageInfo" style="font-size:0.8125rem;color:var(--text-muted)">第 1 页</span>
+                        <div style="display:flex;gap:8px">
+                            <button class="btn btn-secondary btn-sm" id="rssCandPrevBtn">上一页</button>
+                            <button class="btn btn-secondary btn-sm" id="rssCandNextBtn">下一页</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- 影视订阅 -->
+            <div id="page-subscriptions" class="page">
+                <div class="page-header" style="display:flex;justify-content:space-between;align-items:flex-end;flex-wrap:wrap;gap:12px">
+                    <div>
+                        <h1 class="page-title">影视订阅</h1>
+                        <p class="page-subtitle">手动选择剧集或电影 · 只要站内出现即自动下载并立即上传（国产剧自动洗码）</p>
+                    </div>
+                    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                        <button class="btn btn-secondary btn-sm" id="subRefreshBtn">刷新</button>
+                        <button class="btn btn-secondary btn-sm" id="subSearchAllBtn">全部立即搜种</button>
+                        <button class="btn btn-primary btn-sm" id="subAddBtn">+ 添加订阅</button>
+                    </div>
+                </div>
+
+                <div class="stats-grid">
+                    <div class="stat-card queue"><div class="stat-label">订阅总数</div><div class="stat-value" id="sub-stat-total">0</div></div>
+                    <div class="stat-card processing"><div class="stat-label">追更订阅中</div><div class="stat-value" id="sub-stat-running">0</div></div>
+                    <div class="stat-card completed"><div class="stat-label">已完成</div><div class="stat-value" id="sub-stat-completed">0</div></div>
+                    <div class="stat-card" style="--stat-c:var(--accent)"><div class="stat-label">累计命中下发</div><div class="stat-value" id="sub-stat-hits">0</div></div>
+                </div>
+
+                <div class="card">
+                    <div class="card-header" style="flex-wrap:wrap;gap:10px">
+                        <div class="tabs" id="subFilterTabs" style="margin-bottom:0">
+                            <div class="tab active" data-state="">全部</div>
+                            <div class="tab" data-state="R">订阅中</div>
+                            <div class="tab" data-state="S">已暂停</div>
+                            <div class="tab" data-state="C">已完成</div>
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+                            <input type="text" id="subSearchInput" class="form-input" placeholder="过滤剧名 / TMDB ID / 关键词..." style="height:32px;width:220px;font-size:0.8125rem">
+                        </div>
+                    </div>
+                    <div id="subGridContainer" class="sub-grid">
+                        <div class="empty-state"><p>加载中...</p></div>
+                    </div>
                 </div>
             </div>
 

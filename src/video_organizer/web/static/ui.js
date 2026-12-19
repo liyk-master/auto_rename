@@ -157,6 +157,10 @@ function showModal() {
 function hideModal() {
     const overlay = document.getElementById('modalOverlay');
     if (overlay) overlay.classList.remove('show');
+    const box = document.querySelector('#modalOverlay .modal');
+    if (box) box.classList.remove('modal-lg');
+    const cancelBtn = document.getElementById('modalCancelBtn');
+    if (cancelBtn) cancelBtn.style.display = '';
     modalConfirmCallback = null;
 }
 
