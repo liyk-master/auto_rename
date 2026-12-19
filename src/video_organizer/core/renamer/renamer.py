@@ -832,6 +832,27 @@ class VideoRenamer:
             manual_rules_config = config.get("manual_rules", {})
             if manual_rules_config.get("enabled", False):
                 rules_list = manual_rules_config.get("rules", [])
+                # 优先从 DB 读取（UI 管理的规则），DB 无数据时回退 INI（与 LLM Provider 同模式）
+                # 直接查 session/models，不经 config_operations（其 import 链含 web 层，
+                # 在 CLI/监控进程里会触发循环导入）
+                try:
+                    from ...database.models import ManualRule
+                    from ...database.session import get_session_local
+
+                    with get_session_local()() as _db:
+                        _rows = (
+                            _db.query(ManualRule)
+                            .filter(ManualRule.enabled == True)  # noqa: E712
+                            .order_by(ManualRule.sort_order)
+                            .all()
+                        )
+                        db_rules = [
+                            {"rule": r.rule_text, "enabled": r.enabled} for r in _rows
+                        ]
+                    if db_rules:
+                        rules_list = db_rules
+                except Exception as e:
+                    logger.debug(f"从 DB 读取手动规则失败，回退 INI: {e}")
                 normalize_symbols = manual_rules_config.get("normalize_symbols", True)
                 self.rule_engine = ManualRuleEngine(
                     rules_config=rules_list,
@@ -3741,6 +3762,23 @@ class VideoRenamer:
 
         return cleaned
 
+    @staticmethod
+    def _extract_english_title_from_path(file_path: str) -> str:
+        """从 PT 文件名提取英文标题（剥离中文方括号与技术段），供中文名搜索失败时回退"""
+        name = os.path.basename(str(file_path or ""))
+        if not name:
+            return ""
+        name = re.sub(r"\[[^\]]*\]", " ", name)
+        stem = os.path.splitext(name)[0]
+        m = re.search(
+            r"(?i)\b(?:s\d{1,2}e\d{1,4}|s\d{1,2}\b|\d{4}\b|\d{3,4}[pi]\b|\d{2,3}fps\b)",
+            stem,
+        )
+        title = (stem[: m.start()] if m else stem).strip(" .-_")
+        title = re.sub(r"[._]+", " ", title)
+        title = re.sub(r"\s+", " ", title).strip()
+        return title
+
     def _prepare_search_term(self, search_term: str) -> str:
         """准备搜索词，为TMDB搜索优化"""
         if not search_term:
@@ -3928,6 +3966,15 @@ class VideoRenamer:
             except Exception as e:
                 logger.error(f"语言搜索失败: {e}")
 
+            # 占位条目过滤：TMDB "Untitled ..." 为未定名占位，被兜底链误选会产生
+            # "Untitled RSS film-原名" 式错误入库（脱口秀/纪录片单本多例实证）
+            results = [
+                r for r in results
+                if not re.match(
+                    r"(?i)^untitled\b",
+                    str(r.get("title") or r.get("name") or r.get("original_name") or ""),
+                )
+            ]
             return results
 
         results = self._search_cache.get_or_create(cache_key, _do_search)
@@ -6745,6 +6792,48 @@ class VideoRenamer:
                             logger.info(f"父目录名搜索返回 {len(results)} 个结果")
 
             if not results:
+                # 备选策略2.6：中文名搜索全空 → 回退文件名英文标题搜索
+                # HMAX 批量搬运的站方译名常与 TMDB 中文名不一致
+                # （[落魄家庭] → TMDB「雨中浪子」/Rain Dogs），中文名必然 miss；
+                # 从原始文件名剥离中文方括号与技术段后取英文标题再搜一次，
+                # 只接受完全匹配（含年份守卫），防同名误配
+                eng_title = self._extract_english_title_from_path(
+                    metadata.get("original_filename", "")
+                )
+                # 仅当原搜索词含中文（站方译名与 TMDB 中文名不一致）时才回退；
+                # 纯英文标题不触发，避免把 "Blade Runner 2049" 截成 "Blade Runner" 误配
+                if (
+                    eng_title
+                    and re.search(r"[\u4e00-\u9fff]", search_term or "")
+                    and not re.search(r"[\u4e00-\u9fff]", eng_title)
+                ):
+                    logger.info(
+                        f"中文名搜索无结果，尝试文件名英文标题回退搜索: '{eng_title}'"
+                    )
+                    for _eng_type in (
+                        [media_type_hint] if media_type_hint else ["tv", "movie"]
+                    ):
+                        eng_results = self._search_with_language(
+                            eng_title, _eng_type, search_year, "en-US"
+                        )
+                        if not eng_results:
+                            continue
+                        eng_ok, eng_exact = has_exact_match(
+                            eng_results, eng_title, search_year
+                        )
+                        if eng_ok:
+                            logger.info(
+                                f"英文标题回退找到完全匹配: "
+                                f"{eng_exact.get('name', eng_exact.get('title'))}"
+                            )
+                            results = [eng_exact]
+                            search_term = eng_title
+                            prepared_search_term = eng_title
+                            break
+                        logger.info(
+                            f"英文标题回退 '{eng_title}' 在 {_eng_type} 下无完全匹配，跳过"
+                        )
+
                 # 备选策略3：LLM parse_filename 识别原始文件名
                 # 如果启用了LLM兜底，用LLM解析原始文件名获取show_name
                 if self._llm_fallback_enabled and self.llm_translator:
