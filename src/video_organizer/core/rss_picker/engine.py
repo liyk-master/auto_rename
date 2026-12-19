@@ -310,12 +310,33 @@ def parse_episode_group(title: str, desc: str = "", category: str = "tv") -> Tup
     # 剥离可能出现在年份之前的季集/分辨率标记，避免污染剧名键
     name = re.sub(r"\b(?:S\d{1,2}(?:E\d{1,4})?|2160p|1080p|720p|4K)\b.*$", "", raw_name, flags=re.I).strip() or raw_name
 
-    sm = re.search(r"\bS(\d{1,2})E(\d{1,4})\b", t_str, re.I)
+    # SxxExx 单集与连集包：S01E04-S01E07 / S01E04-E07 / S01E04-07 / S01E04E05
+    # 连集包必须返回集段键 E004-007，否则订阅进度/洗版分组会把整包当一集
+    sm = re.search(
+        r"\bS(\d{1,2})E(\d{1,4})(?:\s*[-~–—]\s*(?:S\d{1,2})?E?(\d{1,4})(?![0-9pPiI])|E(\d{1,4}))?\b",
+        t_str,
+        re.I,
+    )
     if sm:
+        ep_start = int(sm.group(2))
+        ep_end_raw = sm.group(3) or sm.group(4)
+        ep_end = int(ep_end_raw) if ep_end_raw else ep_start
+        if ep_start < ep_end <= ep_start + 500:
+            return name, year, "S" + sm.group(1).zfill(2), f"E{ep_start:03d}-{ep_end:03d}"
         return name, year, "S" + sm.group(1).zfill(2), "E" + sm.group(2).zfill(3)
 
     sm_s = re.search(r"\bS(\d{1,2})\b", t_str, re.I)
     sxx = "S" + sm_s.group(1).zfill(2) if sm_s else ("movie" if category == "movie" else "S01")
+
+    # 标题中文连集：第09-10集 / 第9集-第10集；英文连集：E04-E07 / EP04-EP07
+    tm_rng = re.search(r"第\s*(\d{1,4})\s*(?:集)?\s*[-~–—]\s*(?:第\s*)?(\d{1,4})\s*集", t_str) or re.search(
+        r"\bEP(\d{1,4})\s*[-~–—]\s*EP(\d{1,4})\b|\bE(\d{1,4})\s*[-~–—]\s*E(\d{1,4})\b", t_str, re.I
+    )
+    if tm_rng:
+        ep_start = int(tm_rng.group(1) or tm_rng.group(3))
+        ep_end = int(tm_rng.group(2) or tm_rng.group(4))
+        if ep_start < ep_end <= ep_start + 500:
+            return name, year, sxx, f"E{ep_start:03d}-{ep_end:03d}"
 
     # 检查描述中的中文分集号（支持单集如 "第08集" 与连集如 "第07-08集"）
     dm = re.search(r"第\s*(\d{1,2})\s*季\s*第\s*(\d{1,4})(?:[-~](\d{1,4}))?\s*集", desc or "")

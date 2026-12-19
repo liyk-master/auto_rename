@@ -13,6 +13,7 @@ from video_organizer.core.rss_picker.engine import (
     _BAD_RELEASE_RE,
     _has_supported_media_in_torrent,
     _infer_emya_lookup_vtypes,
+    parse_episode_group,
     RssPickerService,
 )
 from video_organizer.core.downloader.qbittorrent_monitor import QBittorrentMonitor
@@ -164,3 +165,23 @@ class TestPoolCleanupBehavior:
         assert ok is True
         mon.session.post.assert_called_once()
         mock_upd.assert_called_once_with("deadbeef1234", "eliminated", "no_supported_videos")
+
+
+class TestEpisodeRangeParsing:
+    """连集包必须解析为集段键，否则订阅进度/洗版分组会把整包当一集。"""
+
+    def test_sxxexx_range_pack(self):
+        title = "Liao Zhai 2026 S01E04-S01E07 2160p WeTV WEB-DL H265 AAC-UBWEB"
+        assert parse_episode_group(title)[2:] == ("S01", "E004-007")
+
+    def test_range_variants(self):
+        assert parse_episode_group("Show 2026 S01E09-E10 2160p")[3] == "E009-010"
+        assert parse_episode_group("Show 2026 S01E04-07 1080p")[3] == "E004-007"
+        assert parse_episode_group("Show 2026 S01E04E05 1080p")[3] == "E004-005"
+        assert parse_episode_group("聊斋 第09-10集 2160p")[3] == "E009-010"
+        assert parse_episode_group("Show E04-E07 1080p")[3] == "E004-007"
+
+    def test_single_episode_not_a_range(self):
+        assert parse_episode_group("Show 2026 S01E04 2160p WEB-DL")[3] == "E004"
+        # 分辨率不能被误读为连集终点
+        assert parse_episode_group("Show 2026 S01E04-2160p WEB-DL")[3] == "E004"
