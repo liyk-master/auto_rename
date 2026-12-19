@@ -229,7 +229,7 @@ class Yun139Uploader:
         if not hasattr(self, '_state_locks'):
             self._state_locks = {}
         if path_md5 not in self._state_locks:
-            self._state_locks[path_md5] = threading.Lock()
+            self._state_locks[path_md5] = threading.RLock()  # 可重入：_load_upload_state 内嵌 _clear_upload_state 会重复加同一把锁，Lock 会自死锁
         return self._state_locks[path_md5]
 
     def _save_upload_state(
