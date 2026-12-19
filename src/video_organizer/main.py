@@ -259,6 +259,9 @@ def force_process_file(file_path: str, config: dict) -> bool:
                     # 复制配置并将支持的扩展名添加进去，因为Factory需要
                     dl_config_ext = dl_config.copy()
                     dl_config_ext["supported_extensions"] = tuple(supported_extensions)
+                    _tmdb_cfg = config.get("tmdb", {}) or {}
+                    dl_config_ext.setdefault("tmdb_api_key", _tmdb_cfg.get("api_key", ""))
+                    dl_config_ext.setdefault("tmdb_base_url", _tmdb_cfg.get("base_url", ""))
 
                     # 创建监控器，传入空回调因为我们只用它来执行删除操作
                     monitor = DownloaderMonitorFactory.create_monitor(
