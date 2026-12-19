@@ -27,6 +27,7 @@ import logging
 import os
 import random
 import shutil
+import glob as _glob_mod
 import threading
 import time
 from pathlib import Path
@@ -119,6 +120,8 @@ class HashWasher:
 
         self._state_lock = threading.Lock()
         self._state_path = self.temp_dir / STATE_FILENAME
+        self._active_temps = set()  # 上传期间的活跃副本，孤儿回收时排除
+        self._active_lock = threading.Lock()
 
     # ====== 对外接口 ======
 
@@ -143,6 +146,7 @@ class HashWasher:
                 logger.warning(f"洗码跳过：文件不存在 {file_path}")
                 return WashResult(file_path, mode="none", message="文件不存在")
 
+            self._cleanup_stale_variants(source)
             if self.mode == "inplace":
                 return self._wash_inplace(source)
             return self._wash_copy(source)
@@ -154,7 +158,11 @@ class HashWasher:
 
     def cleanup(self, result: Optional[WashResult]) -> None:
         """清理洗码产生的临时副本（keep_washed=True 时保留）"""
-        if result is None or not result.is_temp:
+        if result is None:
+            return
+        with self._active_lock:
+            self._active_temps.discard(result.upload_path)
+        if not result.is_temp:
             return
         if self.keep_washed:
             logger.info(f"按配置保留洗码副本: {result.upload_path}")
@@ -166,6 +174,36 @@ class HashWasher:
                 logger.debug(f"已删除洗码副本: {temp_path}")
         except Exception as e:  # noqa: BLE001
             logger.warning(f"删除洗码副本失败: {result.upload_path}, 错误: {e}")
+
+    def _cleanup_stale_variants(self, source: Path) -> None:
+        """回收重跑场景遗留的同名孤儿副本（活跃副本除外）：原始名 + .N 变体"""
+        try:
+            if not self.temp_dir.exists():
+                return
+            stem, suffix = source.stem, source.suffix
+            patterns = [
+                f"{_glob_mod.escape(stem)}{_glob_mod.escape(suffix)}",
+                f"{_glob_mod.escape(stem)}.*{_glob_mod.escape(suffix)}",
+            ]
+            seen = set()
+            for pattern in patterns:
+                for old in self.temp_dir.glob(pattern):
+                    with self._active_lock:
+                        _is_active = str(old) in self._active_temps
+                    if (
+                        _is_active
+                        or old in seen
+                        or old.resolve() == source.resolve()
+                    ):
+                        continue
+                    seen.add(old)
+                    try:
+                        old.unlink()
+                        logger.info(f"回收孤儿洗码副本: {old.name}")
+                    except OSError:
+                        pass
+        except Exception as e:
+            logger.debug(f"清理旧洗码副本失败: {e}")
 
     # ====== 内部实现 ======
 
@@ -205,6 +243,8 @@ class HashWasher:
             logger.warning(f"检查临时目录空间失败（继续尝试洗码）: {e}")
 
         temp_path = self._unique_temp_path(source)
+        with self._active_lock:
+            self._active_temps.add(str(temp_path))
         start = time.time()
         tail = self._random_tail()
 
@@ -219,6 +259,8 @@ class HashWasher:
                     temp_path.unlink()
             except OSError:
                 pass
+            with self._active_lock:
+                self._active_temps.discard(str(temp_path))
             raise
 
         elapsed = time.time() - start

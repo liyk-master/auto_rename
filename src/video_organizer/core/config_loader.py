@@ -130,6 +130,10 @@ DEFAULT_CONFIG = {
         "temp_dir": "data/hash_wash",
         # 调试用：保留洗码后的临时副本不删除
         "keep_washed": False,
+        # 洗码白名单过滤（逗号分隔，空=不限制；如 only_languages=zh 只洗国产剧）
+        "only_languages": "",
+        "only_media_types": "",
+        "exclude_genres": "",
     },
     "logging": {
         "log_level": "INFO",

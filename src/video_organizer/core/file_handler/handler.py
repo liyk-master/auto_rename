@@ -384,6 +384,15 @@ class VideoFileHandler:
 
         # 初始化洗码器（改动文件哈希以绕过网盘秒传/去重，默认关闭）
         hash_wash_config = (config or {}).get("hash_wash") or {}
+        self.hash_wash_only_languages = str(
+            hash_wash_config.get("only_languages", "") or ""
+        ).strip()
+        self.hash_wash_only_media_types = str(
+            hash_wash_config.get("only_media_types", "") or ""
+        ).strip()
+        self.hash_wash_exclude_genres = str(
+            hash_wash_config.get("exclude_genres", "") or ""
+        ).strip()
         try:
             self.hash_washer = HashWasher(hash_wash_config)
             if self.hash_washer.enabled:
@@ -1294,7 +1303,12 @@ class VideoFileHandler:
         # copy 模式会生成临时副本（原文件不动），上传结束后由 finally 清理
         wash_result = None
         upload_path = file_path
-        if getattr(self, "hash_washer", None) is not None:
+        wash_allowed, _wash_skip_reason = self._hash_wash_allowed(
+            metadata, media_type, title, file_path
+        )
+        if not wash_allowed:
+            console_log(f"🔀 [线程#{worker_id}] 洗码跳过: {_wash_skip_reason}")
+        if wash_allowed and getattr(self, "hash_washer", None) is not None:
             wash_result = self.hash_washer.wash(file_path)
             upload_path = wash_result.upload_path
             if wash_result.washed:
@@ -1968,6 +1982,60 @@ class VideoFileHandler:
 
         print(f"DEBUG: 未找到匹配的映射路径")
         return file_path
+
+    def _hash_wash_allowed(self, metadata, media_type, title, file_path):
+        """洗码白名单门控：语言/媒体类型白名单 + 排除类型（动漫等）。
+
+        三项过滤配置（[hash_wash] only_languages / only_media_types /
+        exclude_genres）默认均为空 = 不限制、保持原有行为；任一项非空即生效。
+        返回 (是否允许洗码, 跳过原因)。
+        """
+        lang_whitelist = str(getattr(self, "hash_wash_only_languages", "") or "").strip()
+        type_whitelist = str(getattr(self, "hash_wash_only_media_types", "") or "").strip()
+        exclude_genres_str = str(getattr(self, "hash_wash_exclude_genres", "") or "").strip()
+        if not lang_whitelist and not type_whitelist and not exclude_genres_str:
+            return True, ""
+        _meta = metadata or {}
+        _lang = str(_meta.get("original_language") or "").strip().lower()
+        _mtype = str(_meta.get("media_type") or media_type or "").strip().lower()
+        _name = str(_meta.get("show_name") or _meta.get("title") or title or "")
+        _has_cn = any("一" <= _ch <= "鿿" for _ch in _name)
+        _langs = [x.strip().lower() for x in lang_whitelist.split(",") if x.strip()]
+        _types = [x.strip().lower() for x in type_whitelist.split(",") if x.strip()]
+        _lang_ok = (not lang_whitelist) or (_lang in _langs)
+        if "zh" in _langs and _has_cn and not _lang:
+            _lang_ok = True
+        _type_ok = (not type_whitelist) or (_mtype in _types)
+        _ex_genres = [x.strip().lower() for x in exclude_genres_str.split(",") if x.strip()]
+        _meta_genres = []
+        for _g in (_meta.get("genres") or []):
+            if isinstance(_g, dict):
+                _meta_genres.extend(
+                    [str(_g.get("name") or "").lower(), str(_g.get("id") or "").lower()]
+                )
+            else:
+                _meta_genres.append(str(_g or "").lower())
+        _sub_cat = str(_meta.get("sub_category") or "").lower()
+        _is_excluded_genre = False
+        if _ex_genres:
+            if any(g in _ex_genres for g in _meta_genres if g):
+                _is_excluded_genre = True
+            elif any(
+                k in _ex_genres for k in ("animation", "animated", "动画", "16")
+            ) and (
+                any(k in _sub_cat for k in ("漫", "番", "anime", "animation"))
+                or "/动漫/" in str(file_path)
+                or "/国漫/" in str(file_path)
+            ):
+                _is_excluded_genre = True
+        if _lang_ok and _type_ok and not _is_excluded_genre:
+            return True, ""
+        reason = (
+            "动漫/排除类型"
+            if _is_excluded_genre
+            else f"语言={_lang or '未知'} 类型={_mtype or '未知'} 不在白名单"
+        )
+        return False, reason
 
     def _cleanup_download_task(self, file_path) -> bool:
         """
