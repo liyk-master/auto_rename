@@ -1220,12 +1220,13 @@ class Yun139Uploader:
         content_hash = ""
         try:
             import sqlite3
+            from contextlib import closing
             rp_db = Path("/app/data/rss_picker/rss_picker.db")
             if not rp_db.is_file():
                 rp_db = Path("data/rss_picker/rss_picker.db")
             if rp_db.is_file():
                 st = os.stat(file_path)
-                with sqlite3.connect(str(rp_db), timeout=5) as _rp_con:
+                with closing(sqlite3.connect(str(rp_db), timeout=5)) as _rp_con:
                     _row = _rp_con.execute(
                         "SELECT sha256 FROM file_hashes WHERE file_path=? AND file_size=? AND mtime_ns=?",
                         (str(file_path), st.st_size, st.st_mtime_ns),

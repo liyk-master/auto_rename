@@ -29,6 +29,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -111,7 +112,8 @@ def record_139_upload_stat(
     d_str = date_str or now8().strftime("%Y-%m-%d")
     gb = float(size_bytes) / (1024 ** 3)
     with _UPLOAD_STAT_LOCK:
-        with sqlite3.connect(str(target_db), timeout=15) as db:
+        # sqlite3 连接的上下文管理器只做 commit/rollback 不关闭，必须 closing() 防泄漏
+        with closing(sqlite3.connect(str(target_db), timeout=15)) as db:
             _ensure_ledger_schema(db)
             db.execute("INSERT OR IGNORE INTO ledger(date) VALUES (?)", (d_str,))
             if is_rapid:
@@ -958,10 +960,21 @@ class RssPickerService:
         except OSError:
             pass
 
-    def _connect_db(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect_db(self):
+        """短连接上下文：退出时 commit/rollback 并关闭连接。
+
+        sqlite3.Connection 自身的上下文管理器只做事务提交/回滚、不关闭连接，
+        长驻轮询进程若直接 `with sqlite3.connect(...)` 会逐轮泄漏连接
+        （Windows 上还会锁住数据文件无法删除）。
+        """
         conn = sqlite3.connect(str(self.db_path), timeout=15)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._connect_db() as db:

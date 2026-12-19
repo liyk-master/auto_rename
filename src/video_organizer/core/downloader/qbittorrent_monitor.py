@@ -459,6 +459,7 @@ class QBittorrentMonitor(DownloaderMonitor):
         """同步更新 rss_picker.db 中对应哈希的候选状态。"""
         try:
             import sqlite3
+            from contextlib import closing
             from datetime import datetime, timezone, timedelta
 
             rp_db = Path("/app/data/rss_picker/rss_picker.db")
@@ -467,7 +468,7 @@ class QBittorrentMonitor(DownloaderMonitor):
             if rp_db.is_file():
                 tz8 = timezone(timedelta(hours=8))
                 iso_now = datetime.now(tz8).isoformat()
-                with sqlite3.connect(str(rp_db), timeout=5) as db:
+                with closing(sqlite3.connect(str(rp_db), timeout=5)) as db:
                     db.execute(
                         "UPDATE candidates SET verdict=?, reason=?, decided_at=? WHERE LOWER(qb_hash)=?",
                         (verdict, reason, iso_now, torrent_hash.lower()),
