@@ -610,17 +610,34 @@ async def browse_directory(path: str = ""):
     """
     try:
         if not path:
-            # Windows: 返回驱动器列表
-            import string
+            import os
 
-            drives = [
-                f"{d}:\\" for d in string.ascii_uppercase if Path(f"{d}:\\").exists()
-            ]
+            if os.name == "nt":
+                # Windows: 返回驱动器列表
+                import string
+
+                drives = [
+                    f"{d}:\\"
+                    for d in string.ascii_uppercase
+                    if Path(f"{d}:\\").exists()
+                ]
+                return {
+                    "success": True,
+                    "path": "",
+                    "parent": None,
+                    "directories": drives,
+                    "files": [],
+                }
+            # Linux / 容器环境：列出存在的常用媒体与下载目录，保留根目录入口
+            preferred_roots = ["/downloads", "/media", "/app/strm", "/app/data"]
+            roots = [p for p in preferred_roots if Path(p).exists()]
+            if "/" not in roots:
+                roots.append("/")
             return {
                 "success": True,
                 "path": "",
                 "parent": None,
-                "directories": drives,
+                "directories": roots,
                 "files": [],
             }
 

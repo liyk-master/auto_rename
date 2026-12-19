@@ -1182,20 +1182,30 @@ function showBrowseModal(data) {
 
     let html = `<div class="file-browser"><div class="file-browser-header">
         ${data.parent ? `<button class="btn btn-secondary btn-sm" data-path="${escapeHtml(data.parent)}" data-type="parent">..</button>` : ''}
-        <div class="file-browser-path">${escapeHtml(data.path) || '根目录'}</div>
+        <div class="file-browser-path">${escapeHtml(data.path) || '常用目录'}</div>
+        ${data.path ? `<button class="btn btn-primary btn-sm" data-path="${escapeHtml(data.path)}" data-type="select-current">选择当前目录</button>` : ''}
     </div><div class="file-list">`;
 
-    (data.directories || []).forEach(dir => {
-        const fullPath = data.path ? `${data.path}/${dir}` : dir;
+    const joinBrowsePath = (base, name) => {
+        if (!base) return name;
+        return base.endsWith('/') ? `${base}${name}` : `${base}/${name}`;
+    };
+    const dirs = data.directories || [];
+    const files = data.files || [];
+    if (dirs.length === 0 && files.length === 0) {
+        html += '<div style="padding:20px;text-align:center;color:var(--text-muted)">当前目录为空</div>';
+    }
+    dirs.forEach(dir => {
+        const fullPath = joinBrowsePath(data.path, dir);
         html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="dir">
             <svg class="file-icon folder" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4a2 2 0 00-2 2v12a2 2 0 002 2h16a2 2 0 002-2V8a2 2 0 00-2-2h-8l-2-2z"/></svg>
             <span>${escapeHtml(dir)}</span>
         </div>`;
     });
 
-    (data.files || []).forEach(file => {
+    files.forEach(file => {
         const isVideo = ['.mp4','.mkv','.avi','.mov','.wmv','.flv'].includes(file.extension);
-        const fullPath = data.path ? `${data.path}/${file.name}` : file.name;
+        const fullPath = joinBrowsePath(data.path, file.name);
         html += `<div class="file-item" data-path="${escapeHtml(fullPath)}" data-type="file">
             <svg class="file-icon ${isVideo ? 'video' : ''}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                 <path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><polyline points="14 2 14 8 20 8"/>
@@ -1216,6 +1226,10 @@ function showBrowseModal(data) {
         const parentBtn = body.querySelector('[data-type="parent"]');
         if (parentBtn) {
             parentBtn.addEventListener('click', () => browsePath(parentBtn.dataset.path));
+        }
+        const selectDirBtn = body.querySelector('[data-type="select-current"]');
+        if (selectDirBtn) {
+            selectDirBtn.addEventListener('click', () => selectFile(selectDirBtn.dataset.path));
         }
     }
     const footer = document.getElementById('modalFooter');
