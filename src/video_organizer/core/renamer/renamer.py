@@ -835,24 +835,28 @@ class VideoRenamer:
                 # 优先从 DB 读取（UI 管理的规则），DB 无数据时回退 INI（与 LLM Provider 同模式）
                 # 直接查 session/models，不经 config_operations（其 import 链含 web 层，
                 # 在 CLI/监控进程里会触发循环导入）
-                try:
-                    from ...database.models import ManualRule
-                    from ...database.session import get_session_local
+                # manual_rules.use_db = False 可显式关闭 DB 读取（如单测传入自定义规则时，
+                # 避免被本机 DB 中的规则覆盖）
+                if manual_rules_config.get("use_db", True):
+                    try:
+                        from ...database.models import ManualRule
+                        from ...database.session import get_session_local
 
-                    with get_session_local()() as _db:
-                        _rows = (
-                            _db.query(ManualRule)
-                            .filter(ManualRule.enabled == True)  # noqa: E712
-                            .order_by(ManualRule.sort_order)
-                            .all()
-                        )
-                        db_rules = [
-                            {"rule": r.rule_text, "enabled": r.enabled} for r in _rows
-                        ]
-                    if db_rules:
-                        rules_list = db_rules
-                except Exception as e:
-                    logger.debug(f"从 DB 读取手动规则失败，回退 INI: {e}")
+                        with get_session_local()() as _db:
+                            _rows = (
+                                _db.query(ManualRule)
+                                .filter(ManualRule.enabled == True)  # noqa: E712
+                                .order_by(ManualRule.sort_order)
+                                .all()
+                            )
+                            db_rules = [
+                                {"rule": r.rule_text, "enabled": r.enabled}
+                                for r in _rows
+                            ]
+                        if db_rules:
+                            rules_list = db_rules
+                    except Exception as e:
+                        logger.debug(f"从 DB 读取手动规则失败，回退 INI: {e}")
                 normalize_symbols = manual_rules_config.get("normalize_symbols", True)
                 self.rule_engine = ManualRuleEngine(
                     rules_config=rules_list,

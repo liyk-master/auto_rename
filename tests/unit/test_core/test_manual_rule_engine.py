@@ -274,6 +274,8 @@ class TestRuleIntegrationWithRenamer(unittest.TestCase):
             "manual_rules": {
                 "enabled": True,
                 "normalize_symbols": True,
+                # 单测注入的规则不应被本机 DB 中的规则覆盖
+                "use_db": False,
                 "rules": [
                     {"rule": "replace: 测试 -> 实际", "enabled": True},
                     {"rule": "block: 广告"},
