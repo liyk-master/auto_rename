@@ -76,6 +76,21 @@ class DownloaderMonitorFactory:
             )
             # 设置路径映射
             monitor.path_mappings = path_mappings
+            # 下载守卫配置（全部默认关闭/0=禁用，见 config_template.ini 说明）
+            monitor.max_torrent_size_gb = float(config.get("max_torrent_size_gb", 0) or 0)
+            monitor.size_guard_save_paths = str(
+                config.get("guard_save_paths", "") or config.get("size_guard_save_paths", "") or ""
+            )
+            monitor.size_guard_auto_start = str(config.get("size_guard_auto_start", "false")).strip().lower() in ("1", "true", "yes", "on")
+            monitor.disk_free_guard_gb = float(config.get("disk_free_guard_gb", 0) or 0)
+            monitor.disk_guard_paths = str(config.get("disk_guard_paths", "") or "")
+            monitor.episode_dup_guard = str(config.get("episode_dup_guard", "false")).strip().lower() in ("1", "true", "yes", "on")
+            monitor.stall_guard_hours = float(config.get("stall_guard_hours", 0) or 0)
+            monitor.stall_guard_min_speed_kbps = float(config.get("stall_guard_min_speed_kbps", 100) or 100)
+            monitor.year_guard_year = int(float(config.get("year_guard_year", 0) or 0))
+            monitor.year_guard_size_exempt_bytes = int(float(config.get("year_guard_size_exempt_gb", 0) or 0) * 1024 ** 3)
+            monitor.tmdb_api_key = str(config.get("tmdb_api_key", "") or "")
+            monitor.tmdb_base_url = str(config.get("tmdb_base_url", "") or "https://api.themoviedb.org/3")
             return monitor
         else:
             logger.error(f"Unsupported downloader type: {downloader_type}")

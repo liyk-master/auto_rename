@@ -117,6 +117,10 @@ class FileSystemMonitor:
             config_with_extensions["supported_extensions"] = tuple(
                 self.supported_extensions
             )
+            # 年份守卫复用全局 [tmdb] 配置（downloader 段显式配置优先）
+            _tmdb_cfg = (self.config or {}).get("tmdb", {}) or {}
+            config_with_extensions.setdefault("tmdb_api_key", _tmdb_cfg.get("api_key", ""))
+            config_with_extensions.setdefault("tmdb_base_url", _tmdb_cfg.get("base_url", ""))
 
             monitor = DownloaderMonitorFactory.create_monitor(
                 downloader_type, self._on_download_completed, config_with_extensions
