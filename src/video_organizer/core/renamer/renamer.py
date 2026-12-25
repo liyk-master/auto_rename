@@ -413,6 +413,10 @@ class VideoRenamer:
     # 不入缓存（下次重试）。用于「同名电视剧 vs 动漫」按文件集号剔除容量不足的
     # 候选（见 _filter_candidates_by_episode_capacity）
     _tv_episode_capacity_cache: ThreadSafeLRUCache = ThreadSafeLRUCache(maxsize=2000)
+    # 条目别名/译名缓存：(media_type, tmdb_id) -> {归一化标题别名}
+    # 用于按年份 + 别名消歧（如 2026 剧版《隐瞒之事》在 en-US 下名为
+    # True Love in Disguise，但 JP 别名是 Kakushigoto）
+    _alias_titles_cache: ThreadSafeLRUCache = ThreadSafeLRUCache(maxsize=2000)
     # 模糊类型判定缓存：避免批量处理时重复请求
     _type_resolve_cache: ThreadSafeLRUCache = ThreadSafeLRUCache(maxsize=2000)
     # LLM 文件名解析缓存：同一目录的多集（如 "剧名（2026）/01.mp4"、"02.mp4"）
@@ -1883,6 +1887,69 @@ class VideoRenamer:
             return True
         return False
 
+    @staticmethod
+    def _normalize_title_for_alias(text: str) -> str:
+        """标题归一化（用于别名/译名比对）：小写 + 繁转简 + 仅保留字母数字汉字。"""
+        if not text:
+            return ""
+        t = str(text).strip().lower()
+        if ZHCONV_AVAILABLE:
+            try:
+                t = zhconv.convert(t, "zh-cn")
+            except Exception:
+                pass
+        return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", t)
+
+    def _candidate_has_alias(self, candidate: Dict, media_type: str, target_keys: set) -> bool:
+        """候选条目（含 alternative_titles/translations 别名）是否命中目标搜索词。"""
+        if not target_keys:
+            return False
+        base_titles = [
+            candidate.get(k) or ""
+            for k in ("name", "title", "original_name", "original_title")
+        ]
+        if not media_type:
+            media_type = candidate.get("media_type") or "tv"
+        cache_key = (media_type, candidate.get("id"))
+        cached = self._alias_titles_cache.get(cache_key)
+        if cached is not None:
+            aliases = list(cached)
+        else:
+            aliases = list(base_titles)
+            details = None
+            try:
+                if self.tmdb_client and candidate.get("id"):
+                    if media_type == "tv":
+                        details = self.tmdb_client.get_tv_details(
+                            int(candidate["id"]),
+                            append_to_response="alternative_titles,translations",
+                        )
+                    else:
+                        details = self.tmdb_client.get_movie_details(
+                            int(candidate["id"]),
+                            append_to_response="alternative_titles,translations",
+                        )
+            except Exception as e:
+                logger.debug(f"获取候选 {cache_key} 别名失败: {e}")
+            if details:
+                for _a in (details.get("alternative_titles") or {}).get(
+                    "results", []
+                ):
+                    _t = _a.get("title") or _a.get("name")
+                    if _t:
+                        aliases.append(_t)
+                for _tr in (details.get("translations") or {}).get(
+                    "translations", []
+                ):
+                    _d = _tr.get("data") or {}
+                    _t = _d.get("title") or _d.get("name")
+                    if _t:
+                        aliases.append(_t)
+                self._alias_titles_cache[cache_key] = set(aliases)
+        return any(
+            self._normalize_title_for_alias(a) in target_keys for a in aliases if a
+        )
+
     def _extract_with_regex(
         self, filename: str, keep_trailing_number: bool = False
     ) -> Dict:
@@ -2256,11 +2323,19 @@ class VideoRenamer:
                     continue
 
                 # episode 为 0（如 "命运石之门 0" / "Code Geass 0" 的 0）是标题续作
-                # 编号/版本号，不是集号（剧集从 1 开始）；"02"/"03" 仍保留
-                if (
-                    match_data.get("episode")
-                    and str(match_data["episode"]).lstrip("0") == ""
-                ):
+                # 编号/版本号，不是集号（剧集从 1 开始）；"02"/"03" 仍保留。
+                # 但显式季/集标记里的 E00 是合法的（特别篇/试播集），
+                # 如 ``Show.S01E00.2026.mkv`` / ``Show.E00.mkv`` 绝不能跳过
+                _ep_raw = match_data.get("episode")
+                _ep_str = str(_ep_raw).strip() if _ep_raw is not None else ""
+                _is_explicit_zero = _ep_str != "" and _ep_str.lstrip("0") == "" and bool(
+                    match_data.get("season")
+                    or re.search(
+                        rf"(?i)(?:^|[\s._\-\[\(])e{re.escape(_ep_str)}(?=$|[\s._\-\]\)])",
+                        base_name,
+                    )
+                )
+                if _ep_str.lstrip("0") == "" and _ep_str != "" and not _is_explicit_zero:
                     logger.debug(f"episode 为 0 不当集号，跳过: {name_only[:60]}")
                     continue
 
@@ -4616,7 +4691,7 @@ class VideoRenamer:
             entry_year: 入口目录年份（识别过程中 metadata['year'] 会被 TMDB
                 首播年份覆盖，反推季号必须用目录年份——它通常是某季的播出年份）
         """
-        if not metadata.get("episode"):
+        if metadata.get("episode") is None or metadata.get("episode") == "":
             return
         season = metadata.get("season")
         year = entry_year or metadata.get("year")
@@ -6170,6 +6245,92 @@ class VideoRenamer:
                                 _r["_season_year_boost"] = self._get_season_year_boost(
                                     _r["id"], year_int, _boost_season_arg
                                 )
+
+                    # 年份消歧 + 别名/译名识别：精确匹配（仅按 name/original_name）
+                    # 年份全部不符且对应季也不在目标年份播出，但同批搜索结果中存在
+                    # 年份吻合、且官方别名/译名命中搜索词的候选时，改用该候选。
+                    # 例：Kakushigoto.S01E01.2026 → 2020 动画 name 正好是 Kakushigoto
+                    # 被当唯一精确匹配；2026 剧版在 en-US 下叫 True Love in Disguise，
+                    # 但其 JP 官方别名就是 Kakushigoto，单看 name/original_name 会漏。
+                    if _track_target_year and exact_matches:
+                        def _result_year_key(r):
+                            return str(
+                                r.get("first_air_date") or r.get("release_date") or ""
+                            )[:4]
+
+                        _year_ok_exact = [
+                            r
+                            for r in exact_matches
+                            if _result_year_key(r) == _track_target_year
+                            or (r.get("_season_year_boost") or 0) > 0
+                        ]
+                        if not _year_ok_exact:
+                            _exact_ids = {r.get("id") for r in exact_matches}
+                            _term_keys = {
+                                self._normalize_title_for_alias(t)
+                                for t in (
+                                    _exact_terms
+                                    or [prepared_search_term, search_term]
+                                )
+                                if t
+                            }
+                            _alias_year_candidates = []
+                            for _cand in primary_results or []:
+                                if _cand.get("id") in _exact_ids:
+                                    continue
+                                _cand_type = _cand.get("media_type") or media_type_hint
+                                if media_type_hint and _cand_type != media_type_hint:
+                                    continue
+                                if _result_year_key(_cand) != _track_target_year:
+                                    continue
+                                # 集数容量硬约束：被容量过滤排除过的候选（如 194 集文件
+                                # 对应的 30 集真人剧）不得被年份别名路径重新捞回
+                                try:
+                                    if (
+                                        self._entry_can_hold_episode(
+                                            int(_cand.get("id")), metadata
+                                        )
+                                        is False
+                                    ):
+                                        continue
+                                except (TypeError, ValueError):
+                                    pass
+                                if self._candidate_has_alias(
+                                    _cand, _cand_type or "tv", _term_keys
+                                ):
+                                    _alias_year_candidates.append(_cand)
+                            if _alias_year_candidates:
+                                _alias_year_candidates = (
+                                    self._filter_candidates_by_episode_capacity(
+                                        _alias_year_candidates,
+                                        metadata,
+                                        "年份别名精确匹配",
+                                    )
+                                )
+                            if _alias_year_candidates:
+                                _chosen = max(
+                                    _alias_year_candidates,
+                                    key=lambda r: r.get("popularity", 0),
+                                )
+                                logger.info(
+                                    "年份别名精确匹配覆盖：目标年份 %s，"
+                                    "原精确匹配 %s（%s）年份不符，改选 id=%s %s（%s）"
+                                    % (
+                                        _track_target_year,
+                                        [
+                                            (r.get("id"), _result_year_key(r))
+                                            for r in exact_matches
+                                        ],
+                                        [
+                                            r.get("name") or r.get("title")
+                                            for r in exact_matches
+                                        ],
+                                        _chosen.get("id"),
+                                        _chosen.get("name") or _chosen.get("title"),
+                                        _result_year_key(_chosen),
+                                    )
+                                )
+                                exact_matches = [_chosen]
 
                     def _exact_match_key(r):
                         _m_boost = 0
@@ -8041,7 +8202,8 @@ class VideoRenamer:
 
         # 准备用于格式化的变量字典，优先使用原始标题
         def safe_int(val, default=1):
-            if not val:
+            # 注意：0 是合法集号（S01E00），不能按 falsy 回退到 default=1
+            if val is None or val == "":
                 return default
             if isinstance(val, int):
                 return val

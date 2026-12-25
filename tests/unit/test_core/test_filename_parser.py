@@ -51,6 +51,19 @@ class TestPathContextLayer:
         """中文集号标记（第3集）走 L1，不应被 L2 命中。"""
         assert self.parser.parse("_tmp/一念永恒/第3集 4K.mkv") == {}
 
+    def test_numeric_title_with_explicit_marker_not_eaten(self):
+        """片名以数字开头 + 显式 SxxExx 时不能被 L2 数字开头规则吞掉集号。
+
+        回归：``12 12 12 (2026) {tmdbid-254630} ...-年糕/Season 1/
+        12.12.12.S01E04...mkv`` 曾识别成 S01E12（首段 12 被当集号）。
+        """
+        fn = (
+            "JSON/夸克/12 12 12 (2026) {tmdbid-254630} "
+            "2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-年糕/Season 1/"
+            "12.12.12.S01E04.2160p.ATVP.WEB-DL.DDP5.1.Atmos.DV.HDR.H.265-年糕.mkv"
+        )
+        assert self.parser.parse(fn) == {}
+
 
 class TestDoupoCangqiongEpisode:
     """回归：斗破丨苍穹/210 4K.mkv 应识别 episode=210，而不是被 GuessIt 拆成 S02E10

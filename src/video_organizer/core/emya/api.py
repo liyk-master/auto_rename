@@ -306,7 +306,7 @@ class EmyaApiController:
 
             # 处理快捷导入字段
             media_files = request.media_files or []
-            if request.season_number and request.episode_number and request.media_url:
+            if request.season_number is not None and request.episode_number is not None and request.media_url:
                 # 快捷导入模式：自动创建季/集和媒体文件数据
                 seasons = tmdb_data.get("seasons", [])
                 season_found = False
@@ -802,7 +802,7 @@ class EmyaApiController:
                 episode_id = None
 
                 # 如果是剧集，获取季和集ID
-                if video.video_type == VideoType.TV and season_number and episode_number:
+                if video.video_type == VideoType.TV and season_number is not None and episode_number is not None:
                     season = self.service.get_season(session, video_id, season_number)
                     if season:
                         season_id = season.id

@@ -616,7 +616,14 @@ class Yun139Uploader:
         if content_hash and file_size is not None:
             # 构建 part_info JSON 并 Base64 编码
             if not part_infos:
-                part_infos = [{"partNumber": 1, "partSize": 1000, "parallelHashCtx": {"partOffset": 0}}]
+                first_part_size = min(self.client._get_part_size(file_size), file_size)
+                part_infos = [
+                    {
+                        "partNumber": 1,
+                        "partSize": first_part_size,
+                        "parallelHashCtx": {"partOffset": 0},
+                    }
+                ]
 
             import json
             part_info_json = json.dumps(part_infos)

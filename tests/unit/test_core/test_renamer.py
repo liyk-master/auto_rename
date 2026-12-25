@@ -41,6 +41,23 @@ class TestVideoRenamer:
             for key in expected:
                 assert result.get(key) == expected[key]
 
+    def test_explicit_episode_zero_kept(self, renamer):
+        """显式标记 S01E00/E00 是合法特别篇/试播集，不得被「0 当标题续作」规则吞掉。
+
+        回归：一年一度笑声大会.The.Big.Laugh.Show.S01E00.2026... 曾识别成 S01E01。
+        """
+        md = renamer._extract_with_regex(
+            "一年一度笑声大会.The.Big.Laugh.Show.S01E00.2026.2160p.iQIYI.WEB-DL.H265.DDP5.1-ADWeb.mkv"
+        )
+        assert md.get("season") == "01"
+        assert int(md.get("episode")) == 0
+        # 无显式标记的「标题 0」仍不当集号
+        md2 = renamer._extract_with_regex("命运石之门 0")
+        assert md2.get("episode") is None
+        # 裸 E00 也算显式标记
+        md3 = renamer._extract_with_regex("Some.Show.E00.1080p.mkv")
+        assert int(md3.get("episode")) == 0
+
     def test_anime_bracket_hyphen_episode_not_polluted(self, renamer):
         """A 型 `[组名] 剧名 - N [标签]`：分辨率标签不得误判为年份。
 
@@ -434,6 +451,91 @@ class TestVideoRenamer:
         assert result["show_name"] == "Game of Thrones"
         assert result["year"] == "2011"
         assert isinstance(result["tmdb_id"], int)
+
+    @patch("video_organizer.core.renamer.renamer.TMDBClient")
+    def test_enrich_prefers_year_matched_alias_entry(self, mock_tmdb_client):
+        """同名条目年份不符时，用年份+别名锁定目标条目。
+
+        回归：Kakushigoto.S01E01.2026 被识别成 2020 动画《隐瞒之事》
+        (id=95433)；实际应为 2026 剧版 (id=254364，en-US 名
+        True Love in Disguise，但 JP 别名是 Kakushigoto)。
+        """
+        mock_client_instance = MagicMock()
+        mock_tmdb_client.return_value = mock_client_instance
+        mock_client_instance.search_all_pages.return_value = [
+            {
+                "id": 95433,
+                "name": "Kakushigoto",
+                "original_name": "かくしごと",
+                "media_type": "tv",
+                "first_air_date": "2020-04-02",
+                "popularity": 16.1,
+                "genre_ids": [16, 35],
+            },
+            {
+                "id": 254364,
+                "name": "True Love in Disguise",
+                "original_name": "隐瞒之事",
+                "media_type": "tv",
+                "first_air_date": "2026-12-17",
+                "popularity": 17.6,
+                "genre_ids": [18, 9648],
+            },
+        ]
+
+        def _details(tv_id, **kwargs):
+            if int(tv_id) == 254364:
+                return {
+                    "id": 254364,
+                    "name": "隐瞒之事",
+                    "original_name": "隐瞒之事",
+                    "first_air_date": "2026-12-17",
+                    "alternative_titles": {
+                        "results": [{"iso_3166_1": "JP", "title": "Kakushigoto"}]
+                    },
+                    "translations": {"translations": []},
+                    "seasons": [
+                        {"season_number": 1, "episode_count": 24, "air_date": "2026-12-17"}
+                    ],
+                }
+            return {
+                "id": 95433,
+                "name": "隐瞒之事",
+                "original_name": "かくしごと",
+                "first_air_date": "2020-04-02",
+                "alternative_titles": {"results": []},
+                "translations": {"translations": []},
+                "seasons": [
+                    {"season_number": 1, "episode_count": 12, "air_date": "2020-04-02"}
+                ],
+            }
+
+        mock_client_instance.get_tv_details.side_effect = _details
+        mock_client_instance.get_tv_episode_details.return_value = {
+            "name": "第1集",
+            "still_path": "",
+            "overview": "",
+            "vote_average": 0,
+        }
+        mock_client_instance.get_tv_credits.return_value = {"cast": [], "crew": []}
+        mock_client_instance.get_external_ids.return_value = {
+            "imdb_id": "",
+            "tvdb_id": 0,
+            "tvrage_id": 0,
+        }
+
+        renamer = VideoRenamer("your_tmdb_api_key")
+        metadata = {
+            "show_name": "Kakushigoto",
+            "season": "01",
+            "episode": "01",
+            "year": "2026",
+            "media_type": "tv",
+            "original_filename": "Kakushigoto.S01E01.2026.2160p.YK.HQ.WEB-DL.H265.DV.AAC.mkv",
+        }
+        result = renamer._enrich_with_tmdb(metadata)
+        assert result.get("tmdb_id") == 254364
+        assert result.get("year") == "2026"
 
     @patch("video_organizer.core.renamer.renamer.TMDBClient")
     def test_resolve_ambiguous_type_tv_by_year(self, mock_tmdb_client):

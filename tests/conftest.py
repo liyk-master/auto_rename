@@ -24,6 +24,7 @@ def _isolate_renamer_shared_cache():
         "_type_resolve_cache",
         "_llm_parse_cache",
         "_tv_episode_capacity_cache",
+        "_alias_titles_cache",
     ]
     saved = {}
     for name in names:

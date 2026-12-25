@@ -1983,7 +1983,7 @@ class EmyaService:
 
         # 预取 season number（TMDB 预取需要，纯运算无事务）
         if is_tv:
-            season_num = season or 1
+            season_num = season if season is not None else 1
             for part in folder_parts:
                 season_match = re.match(r'Season (\d+)', part, re.IGNORECASE)
                 if season_match:
@@ -2058,7 +2058,7 @@ class EmyaService:
                         self._enrich_season_from_tmdb(session, season_obj, tmdb_season_details)
 
                 episode_id = None
-                if episode:
+                if episode is not None:
                     episode_obj = self.get_episode(session, season_obj.id, episode)
                     if episode_obj is None:
                         episode_obj = self.create_episode(

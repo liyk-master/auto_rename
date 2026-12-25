@@ -423,15 +423,49 @@ def yun139_download_url(
             logger.warning(f"解析 part_info 失败: {e}")
 
     # 秒传
-    upload_data = client.rapid_upload(
-        sha256=sha256,
-        size=size,
-        filename=decoded_name,
-        parent_id=parent_id,
-        part_infos=part_infos,
-        app_mode=is_app_mode,
-        is_pc_client=is_pc_client,
-    )
+    try:
+        upload_data = client.rapid_upload(
+            sha256=sha256,
+            size=size,
+            filename=decoded_name,
+            parent_id=parent_id,
+            part_infos=part_infos,
+            app_mode=is_app_mode,
+            is_pc_client=is_pc_client,
+        )
+    except Exception as e:
+        logger.warning(
+            "Yun139 秒传异常: file=%s size=%s sha256=%s app_mode=%s pc_client=%s err=%s",
+            decoded_name,
+            size,
+            sha256,
+            is_app_mode,
+            is_pc_client,
+            e,
+        )
+        # PC 客户端协议失败时回退网页端协议再试一次（_request 已记录请求/响应）
+        if is_pc_client:
+            try:
+                upload_data = client.rapid_upload(
+                    sha256=sha256,
+                    size=size,
+                    filename=decoded_name,
+                    parent_id=parent_id,
+                    part_infos=part_infos,
+                    app_mode=is_app_mode,
+                    is_pc_client=False,
+                )
+            except Exception as e2:
+                logger.warning("Yun139 秒传回退网页模式仍失败: %s", e2)
+                return JSONResponse(
+                    status_code=500,
+                    content={"error": "秒传失败", "detail": str(e2)},
+                )
+        else:
+            return JSONResponse(
+                status_code=500,
+                content={"error": "秒传失败", "detail": str(e)},
+            )
 
     if not upload_data["success"]:
         return JSONResponse(

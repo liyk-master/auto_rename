@@ -442,7 +442,15 @@ class MediaTrackerClient:
                         logger.info("\u751f\u6210 STRM \u6587\u4ef6\uff08PC \u6a21\u5f0f\uff0cSHA256\uff09: %s", renamed_filename)
 
                         # \u6784\u9020\u9ed8\u8ba4\u5206\u7247\u4fe1\u606f
-                        part_infos = [{"partNumber": 1, "partSize": 1000, "parallelHashCtx": {"partOffset": 0}}]
+                        part_infos = [
+                            {
+                                "partNumber": 1,
+                                "partSize": min(
+                                    uploader.client._get_part_size(file_size), file_size
+                                ),
+                                "parallelHashCtx": {"partOffset": 0},
+                            }
+                        ]
 
                         strm_url = uploader.generate_strm_url(
                             file_id="",  # PC \u6a21\u5f0f\u4e0d\u4f7f\u7528 fileId
@@ -479,7 +487,15 @@ class MediaTrackerClient:
                             file_name=renamed_filename,
                             content_hash=sha256,
                             file_size=file_size,
-                            part_infos=[{"partNumber": 1, "partSize": 1000, "parallelHashCtx": {"partOffset": 0}}],
+                            part_infos=[
+                                {
+                                    "partNumber": 1,
+                                    "partSize": min(
+                                        uploader.client._get_part_size(file_size), file_size
+                                    ),
+                                    "parallelHashCtx": {"partOffset": 0},
+                                }
+                            ],
                         )
                     elif strm_url:
                         emya_media_url = strm_url
@@ -592,7 +608,15 @@ class MediaTrackerClient:
                     file_name=renamed_filename,
                     content_hash=sha256,
                     file_size=file_size,
-                    part_infos=[{"partNumber": 1, "partSize": 1000, "parallelHashCtx": {"partOffset": 0}}],
+                    part_infos=[
+                        {
+                            "partNumber": 1,
+                            "partSize": min(
+                                uploader.client._get_part_size(file_size), file_size
+                            ),
+                            "parallelHashCtx": {"partOffset": 0},
+                        }
+                    ],
                 )
 
             if not emya_media_url:

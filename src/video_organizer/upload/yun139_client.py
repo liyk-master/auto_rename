@@ -352,6 +352,18 @@ class Yun139:
         _logger.debug("<<< 状态码: %d", response.status_code)
         _logger.debug("<<< 响应: %s", response.text[:2000])
 
+        # 失败时把请求体与响应提到 WARNING：线上日志级别是 INFO，
+        # 之前的 DEBUG 让 04000002 这类参数错误完全看不到请求内容
+        if response.status_code >= 400 or not response.text.strip():
+            _logger.warning(
+                "Yun139 请求异常: %s %s | status=%s | body=%s | response=%s",
+                method,
+                path,
+                response.status_code,
+                body[:2000],
+                response.text[:2000],
+            )
+
         response.raise_for_status()
 
         result = response.json()
@@ -360,6 +372,14 @@ class Yun139:
             error_code = result.get('code', 'unknown')
             error_message = result.get('message', '请求失败')
             error_data = result.get('data', {})
+
+            _logger.warning(
+                "Yun139 接口返回失败: %s | mode=%s | body=%s | response=%s",
+                path,
+                "app" if is_app_mode else ("pc_client" if is_pc_client else "web"),
+                body[:2000],
+                response.text[:2000],
+            )
 
             # 构建详细错误信息
             detailed_error = f"{error_message} (code: {error_code})"
@@ -1380,8 +1400,23 @@ class Yun139:
         秒传文件（不实际上传，通过 SHA256 匹配已有文件）
         """
         filename = self.sanitize_filename(filename)
+        # 分片信息必须与文件大小一致：旧调用方/STRM URL 里的占位值
+        # partSize=1000 在 PC 客户端模式下会被 139 判为「请求参数不合法
+        # (00010002) 04000002」，按真实分片规则重新生成首片信息
+        default_first_part = {
+            "partNumber": 1,
+            "partSize": min(self._get_part_size(size), size),
+            "parallelHashCtx": {"partOffset": 0},
+        }
         if not part_infos:
-            part_infos = [{"partNumber": 1, "partSize": 1000, "parallelHashCtx": {"partOffset": 0}}]
+            part_infos = [default_first_part]
+        elif len(part_infos) == 1:
+            only = part_infos[0] or {}
+            only_size = only.get("partSize")
+            if not only_size or only_size <= 0 or (
+                only_size == 1000 and size != 1000
+            ):
+                part_infos = [default_first_part]
 
         # 客户端模式（App / PC 客户端）额外参数
         if app_mode or is_pc_client:
