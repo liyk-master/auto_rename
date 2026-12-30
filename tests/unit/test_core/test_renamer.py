@@ -453,6 +453,232 @@ class TestVideoRenamer:
         assert isinstance(result["tmdb_id"], int)
 
     @patch("video_organizer.core.renamer.renamer.TMDBClient")
+    def test_parent_dir_does_not_override_valid_season_year_match(
+        self, mock_tmdb_client
+    ):
+        """回归：Signal.S02E08.2026 放在旧/无关中文目录下不能被父目录劫持。
+
+        Signal 精确匹配到 2016 开播的《信号》(64840)，第 2 季 2026 播出；
+        父目录《豆豆与夸克之神秘朋友》(277250) 只有 1 集，容量装不下
+        S02E08，不得覆盖文件名的精确匹配。
+        """
+        client = MagicMock()
+        mock_tmdb_client.return_value = client
+
+        def _search(method, term, **kwargs):
+            if term == "Signal":
+                return [
+                    {
+                        "id": 64840,
+                        "name": "Signal",
+                        "media_type": "tv",
+                        "first_air_date": "2016-01-22",
+                        "popularity": 53.2,
+                        "genre_ids": [80, 18, 9648],
+                    },
+                    {
+                        "id": 78580,
+                        "name": "Signal",
+                        "media_type": "tv",
+                        "first_air_date": "2018-04-10",
+                        "popularity": 14.2,
+                        "genre_ids": [80, 18, 9648],
+                    },
+                ]
+            if term == "豆豆与夸克之神秘朋友":
+                return [
+                    {
+                        "id": 277250,
+                        "name": "豆豆与夸克之神秘朋友",
+                        "media_type": "tv",
+                        "first_air_date": "",
+                        "popularity": 0.08,
+                        "genre_ids": [10762],
+                    }
+                ]
+            return []
+
+        client.search_all_pages.side_effect = _search
+        client.search_web_fallback.return_value = []
+        details_by_id = {
+            277250: {
+                "id": 277250,
+                "name": "豆豆与夸克之神秘朋友",
+                "original_name": "豆豆与夸克之神秘朋友",
+                "first_air_date": "",
+                "seasons": [
+                    {"season_number": 1, "episode_count": 1, "air_date": None}
+                ],
+                "number_of_seasons": 1,
+                "number_of_episodes": 1,
+                "genres": [{"name": "儿童"}],
+            },
+            78580: {
+                "id": 78580,
+                "name": "Signal",
+                "original_name": "Signal",
+                "first_air_date": "2018-04-10",
+                "seasons": [
+                    {"season_number": 1, "episode_count": 10, "air_date": "2018-04-10"}
+                ],
+                "number_of_seasons": 1,
+                "number_of_episodes": 10,
+                "genres": [],
+            },
+        }
+        sig_details = {
+            "id": 64840,
+            "name": "信号",
+            "original_name": "시그널",
+            "first_air_date": "2016-01-22",
+            "overview": "",
+            "poster_path": "",
+            "backdrop_path": "",
+            "vote_average": 0,
+            "vote_count": 0,
+            "popularity": 53.2,
+            "genres": [],
+            "origin_country": ["KR"],
+            "original_language": "ko",
+            "adult": False,
+            "status": "Returning Series",
+            "number_of_seasons": 2,
+            "number_of_episodes": 24,
+            "seasons": [
+                {"season_number": 1, "episode_count": 16, "air_date": "2016-01-22"},
+                {"season_number": 2, "episode_count": 8, "air_date": "2026-03-13"},
+            ],
+        }
+        details_by_id[64840] = sig_details
+        client.get_tv_details.side_effect = lambda tid, **kw: details_by_id.get(
+            tid, sig_details if tid == 64840 else {}
+        )
+        client.get_tv_credits.return_value = {"cast": [], "crew": []}
+        client.get_external_ids.return_value = {}
+        client.get_tv_episode_details.return_value = {}
+
+        renamer = VideoRenamer("your_tmdb_api_key")
+        path = (
+            "/downloads/豆豆与夸克之神秘朋友 (2026)/"
+            "Signal.S02E08.2026.1080p.AMZN.WEB-DL.DDP2.0.H.264.mkv"
+        )
+        md = renamer.extract_metadata(path)
+        assert md.get("tmdb_id") == 64840
+        assert md.get("show_name") == "信号"
+        assert int(md.get("season")) == 2
+        assert int(md.get("episode")) == 8
+
+    @patch("video_organizer.core.renamer.renamer.TMDBClient")
+    def test_chinese_numeral_season_suffix_fallback(self, mock_tmdb_client):
+        """主搜索带中文数字季后缀 0 结果时，剥离「第二季」再搜一次。
+
+        回归：好搭档.第二季.S02E05.mp4 → 搜索词「好搭档第二季」在 TMDB
+        为 0 结果，无父目录剧名时识别失败（或父目录为 up 时误配到别的剧）。
+        """
+        client = MagicMock()
+        mock_tmdb_client.return_value = client
+
+        def _search(method, term, **kwargs):
+            if term == "好搭档" and method in ("search_tv", "search_multi"):
+                return [
+                    {
+                        "id": 243761,
+                        "name": "好搭档",
+                        "original_name": "굿파트너",
+                        "media_type": "tv",
+                        "first_air_date": "2024-07-12",
+                        "popularity": 26.7,
+                        "genre_ids": [18, 35],
+                    }
+                ]
+            return []
+
+        client.search_all_pages.side_effect = _search
+        client.search_web_fallback.return_value = []
+        client.get_tv_details.return_value = {
+            "id": 243761,
+            "name": "好搭档",
+            "original_name": "굿파트너",
+            "first_air_date": "2024-07-12",
+            "overview": "",
+            "poster_path": "",
+            "backdrop_path": "",
+            "vote_average": 0,
+            "vote_count": 0,
+            "popularity": 26.7,
+            "genres": [],
+            "origin_country": ["KR"],
+            "original_language": "ko",
+            "adult": False,
+            "status": "Returning Series",
+            "number_of_seasons": 2,
+            "number_of_episodes": 32,
+            "seasons": [
+                {"season_number": 2, "episode_count": 16, "air_date": "2025-04-01"}
+            ],
+        }
+        client.get_tv_credits.return_value = {"cast": [], "crew": []}
+        client.get_external_ids.return_value = {}
+        client.get_tv_episode_details.return_value = {}
+
+        renamer = VideoRenamer("your_tmdb_api_key")
+        md = renamer.extract_metadata("/downloads/好搭档.第二季.S02E05.mp4")
+        assert md.get("tmdb_id") == 243761
+        assert md.get("show_name") == "好搭档"
+        assert int(md.get("episode")) == 5
+
+    @patch("video_organizer.core.renamer.renamer.TMDBClient")
+    def test_explicit_tmdbid_not_overridden_by_name_cache(self, mock_tmdb_client):
+        """显式 {[tmdbid=...;type=tv]} 不得被进程级名称缓存覆写。
+
+        回归：先识别过 人生七年10 -> 335326 后，再识别
+        人生七年10 {[tmdbid=32350;type=tv]} S10E01.mp4 时，
+        旧逻辑会用名称缓存把 32350 覆盖成 335326，返回错误标题「人生七年10」。
+        """
+        client = MagicMock()
+        mock_tmdb_client.return_value = client
+        client.get_tv_details.return_value = {
+            "id": 32350,
+            "name": "人生七年",
+            "original_name": "The Up Series",
+            "first_air_date": "1964-05-05",
+            "overview": "",
+            "poster_path": "",
+            "backdrop_path": "",
+            "vote_average": 0,
+            "vote_count": 0,
+            "popularity": 0,
+            "genres": [],
+            "origin_country": ["GB"],
+            "original_language": "en",
+            "adult": False,
+            "status": "Returning Series",
+            "number_of_seasons": 10,
+            "number_of_episodes": 10,
+            "seasons": [
+                {"season_number": 10, "episode_count": 2, "air_date": "2026-09-15"}
+            ],
+        }
+        client.get_tv_credits.return_value = {"cast": [], "crew": []}
+
+        renamer = VideoRenamer("your_tmdb_api_key")
+        # 模拟第一次识别留下的名称缓存（人生七年10 -> 335326）
+        VideoRenamer._tmdb_name_to_id["人生七年10_tv_"] = "335326"
+        result = renamer._enrich_with_tmdb(
+            {
+                "show_name": "人生七年10",
+                "tmdb_id": "32350",
+                "media_type": "tv",
+                "season": "10",
+                "episode": "01",
+                "original_filename": "/tmp/人生七年10 {[tmdbid=32350;type=tv]} S10E01.mp4",
+            }
+        )
+        assert str(result.get("tmdb_id")) == "32350"
+        assert result.get("show_name") == "人生七年"
+        client.search_all_pages.assert_not_called()
+
+    @patch("video_organizer.core.renamer.renamer.TMDBClient")
     def test_enrich_prefers_year_matched_alias_entry(self, mock_tmdb_client):
         """同名条目年份不符时，用年份+别名锁定目标条目。
 

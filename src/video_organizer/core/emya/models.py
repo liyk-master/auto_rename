@@ -16,6 +16,7 @@ from sqlalchemy import (
     Text,
     DateTime,
     JSON,
+    Double,
     Enum,
     ForeignKey,
     Index,
@@ -541,6 +542,84 @@ class VideoGenre(Base, TimestampMixin):
     # 注意: 数据库实际表中没有 name_en 字段
 
     __table_args__ = (UniqueConstraint("tmdb_id", name="uq_genre_tmdb_id"),)
+
+
+class VideoTag(Base, TimestampMixin):
+    """视频标签表（TMDB keywords）"""
+
+    __tablename__ = "video_tag"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_list_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, comment="视频ID"
+    )
+    tmdb_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, comment="TMDB 关键词ID"
+    )
+    name: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="", comment="标签名称"
+    )
+
+    __table_args__ = (
+        UniqueConstraint("video_list_id", "tmdb_id", name="unx_list_tag"),
+        Index("idx_video_tag_name", "name"),
+    )
+
+
+class VideoCollection(Base, TimestampMixin):
+    """电影合集表（TMDB belongs_to_collection）"""
+
+    __tablename__ = "video_collection"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    tmdb_id: Mapped[str] = mapped_column(
+        String(255), nullable=False, unique=True, comment="TMDB 合集ID"
+    )
+    name: Mapped[str] = mapped_column(
+        String(255), nullable=False, default="", comment="合集名称"
+    )
+
+
+class VideoCollectionItem(Base, TimestampMixin):
+    """电影合集关联表"""
+
+    __tablename__ = "video_collection_item"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    collection_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, index=True, comment="合集ID"
+    )
+    video_list_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, index=True, comment="视频ID"
+    )
+
+    __table_args__ = (
+        UniqueConstraint("collection_id", "video_list_id", name="unx_collection_list"),
+    )
+
+
+class VideoRating(Base, TimestampMixin):
+    """视频评分缓存表（按来源存评分）"""
+
+    __tablename__ = "video_rating"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    video_list_id: Mapped[int] = mapped_column(
+        Integer, nullable=False, comment="视频ID"
+    )
+    source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="tmdb", comment="评分来源"
+    )
+    rating: Mapped[float] = mapped_column(
+        Double, nullable=False, default=0.0, comment="评分"
+    )
+    votes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, comment="评分人数"
+    )
+
+    __table_args__ = (
+        UniqueConstraint("video_list_id", "source", name="unx_video_rating"),
+    )
 
 
 class VideoPeople(Base, TimestampMixin):

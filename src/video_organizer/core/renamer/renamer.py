@@ -4983,6 +4983,42 @@ class VideoRenamer:
         event.set()
         return result
 
+    @staticmethod
+    def _apply_tmdb_taxonomy_to_metadata(metadata: Dict, details: Dict) -> None:
+        """把 TMDB details 里的关键词标签/合集/评分人数带进 metadata。
+
+        emya 入库时据此写 video_tag / video_collection / video_rating。
+        """
+        if not isinstance(metadata, dict) or not isinstance(details, dict):
+            return
+
+        raw_kw = details.get("keywords")
+        if isinstance(raw_kw, dict):
+            kw_list = raw_kw.get("keywords")
+            if kw_list is None:
+                kw_list = raw_kw.get("results")
+        elif isinstance(raw_kw, list):
+            kw_list = raw_kw
+        else:
+            kw_list = None
+
+        if kw_list is not None:
+            keywords = []
+            for item in kw_list:
+                if isinstance(item, dict):
+                    name = str(item.get("name") or "").strip()
+                    if name:
+                        keywords.append({"id": item.get("id"), "name": name})
+                elif isinstance(item, str) and item.strip():
+                    keywords.append({"name": item.strip()})
+            metadata["keywords"] = keywords
+
+        if "belongs_to_collection" in details:
+            col = details.get("belongs_to_collection")
+            metadata["belongs_to_collection"] = col if isinstance(col, dict) else None
+        if details.get("vote_count") is not None:
+            metadata["vote_count"] = details.get("vote_count", 0)
+
     def _save_to_tmdb_cache(
         self, metadata: Dict, search_alias: Optional[str] = None
     ) -> None:
@@ -5024,6 +5060,9 @@ class VideoRenamer:
             "original_language",
             "overview",
             "rating",
+            "vote_count",
+            "keywords",
+            "belongs_to_collection",
             "media_type",
         ]:
             if key in metadata:
@@ -5302,6 +5341,9 @@ class VideoRenamer:
                         "original_language",
                         "overview",
                         "rating",
+                        "vote_count",
+                        "keywords",
+                        "belongs_to_collection",
                     ]:
                         if key in cached_metadata:
                             metadata[key] = cached_metadata[key]
@@ -5329,12 +5371,20 @@ class VideoRenamer:
             # （每年重制/翻拍的剧必中；集数容量校验也拦不住，各版集数都够）。
             # 有年份只查带年份的键；文件与目录都没年份证据时才退回无年份键。
             name_key = self._name_id_cache_key(show_name, media_type, entry_year)
+            # ⚙ 已有显式 tmdb_id（文件名硬标记 {tmdbid=...} / 已锁定 ID）时
+            # 不得再查名称缓存：名称缓存是「同名 -> 上一个条目」的进程级映射，
+            # 先识别过《人生七年10》(335326) 后，带 {tmdbid=32350;type=tv}
+            # 的文件会被名称缓存覆写成 335326，返回错误标题（即使
+            # locked_snapshot 最后把 tmdb_id 还原成 32350，标题/年份已污染）
             cached_tmdb_id = (
                 self._tmdb_name_to_id.get(name_key)
-                if show_name and name_key and not _compact_sequel_form
+                if not existing_tmdb_id
+                and show_name
+                and name_key
+                and not _compact_sequel_form
                 else None
             )
-            if cached_tmdb_id is None and not entry_year:
+            if cached_tmdb_id is None and not entry_year and not existing_tmdb_id:
                 name_key = self._name_id_cache_key(show_name, media_type, None)
                 cached_tmdb_id = (
                     self._tmdb_name_to_id.get(name_key)
@@ -5534,6 +5584,7 @@ class VideoRenamer:
                             metadata["genres"] = [
                                 genre["name"] for genre in details.get("genres", [])
                             ]
+                            self._apply_tmdb_taxonomy_to_metadata(metadata, details)
                             metadata["original_name"] = details.get("original_name", "")
                             metadata["original_language"] = details.get(
                                 "original_language", ""
@@ -5665,6 +5716,7 @@ class VideoRenamer:
                             metadata["genres"] = [
                                 genre["name"] for genre in details.get("genres", [])
                             ]
+                            self._apply_tmdb_taxonomy_to_metadata(metadata, details)
                             metadata["original_title"] = details.get(
                                 "original_title", ""
                             )
@@ -6402,13 +6454,46 @@ class VideoRenamer:
                                         # 无交集但父目录中文搜索唯一命中：
                                         # 命名者用中文目录指定主剧名，英文文件名
                                         # 是英译/通用名（撞同名剧），用父目录
-                                        # 唯一结果消除歧义
-                                        logger.info(
-                                            f"英文完全匹配与父目录中文名 '{_pn}' "
-                                            f"无交集，但父目录唯一命中 "
-                                            f"id={_parent_results[0].get('id')}，采用之"
-                                        )
-                                        exact_matches = _parent_results[:1]
+                                        # 唯一结果消除歧义。
+                                        # ⚙ 父目录条目还要过集数容量校验：
+                                        # 目录可能是旧识别残留/无关文件夹名，
+                                        # 如 Signal.S02E08.2026 放在
+                                        # 豆豆与夸克之神秘朋友 (2026) 目录下，
+                                        # 该条目 TMDB 只有 1 集，装不下
+                                        # S02E08，不能覆盖文件名本身的
+                                        # 精确匹配（Signal→信号 64840）。
+                                        _pn_cand = _parent_results[0]
+                                        _pn_can_hold = None
+                                        if (
+                                            (_pn_cand.get("media_type") or "tv")
+                                            == "tv"
+                                            and media_type_hint == "tv"
+                                            and _pn_cand.get("id")
+                                        ):
+                                            try:
+                                                _pn_can_hold = (
+                                                    self._entry_can_hold_episode(
+                                                        _pn_cand["id"], metadata
+                                                    )
+                                                )
+                                            except Exception:
+                                                _pn_can_hold = None
+                                        if _pn_can_hold is False:
+                                            logger.info(
+                                                f"英文完全匹配与父目录中文名 '{_pn}' "
+                                                f"无交集，父目录唯一命中 "
+                                                f"id={_pn_cand.get('id')} "
+                                                f"但集数容量装不下文件 "
+                                                f"S{metadata.get('season')}E{metadata.get('episode')}"
+                                                f"，保留文件名精确匹配"
+                                            )
+                                        else:
+                                            logger.info(
+                                                f"英文完全匹配与父目录中文名 '{_pn}' "
+                                                f"无交集，但父目录唯一命中 "
+                                                f"id={_pn_cand.get('id')}，采用之"
+                                            )
+                                            exact_matches = [_pn_cand]
                             except Exception as e:
                                 logger.debug(f"父目录中文名交集筛选失败: {e}")
 
@@ -6692,6 +6777,57 @@ class VideoRenamer:
                         elif alt_results:
                             results = alt_results[:5]  # 取前5个结果
                             logger.info(f"备选搜索返回 {len(results)} 个结果")
+
+                # 备选策略1.4：剥离剧名尾部文本季号（"好搭档第二季" -> "好搭档"）
+                # 中文数字季号（第二季/第十季）故意未在 _prepare_search_term 里
+                # 统一剥离（避免改变现有搜索词语义）；仅当前面的搜索全部 0 结果时
+                # 先剥离再试一次，命中后还会再走父目录/LLM 等后续兜底
+                if not results:
+                    _base_no_cn_season = re.sub(
+                        r"\s*第[一二三四五六七八九十百千零〇两\d]+季$",
+                        "",
+                        search_term,
+                    ).strip()
+                    if (
+                        _base_no_cn_season
+                        and _base_no_cn_season != search_term
+                        and len(_base_no_cn_season) >= 2
+                    ):
+                        logger.info(
+                            f"剥离剧名尾部季后缀搜: '"
+                            f"{search_term}' -> '{_base_no_cn_season}'"
+                        )
+                        alt_results = self._search_with_language(
+                            _base_no_cn_season,
+                            media_type_hint,
+                            search_year,
+                            primary_language,
+                        ) or self._search_with_language(
+                            _base_no_cn_season,
+                            media_type_hint,
+                            search_year,
+                            secondary_language,
+                        )
+                        if alt_results:
+                            _base_prepared = self._prepare_search_term(
+                                _base_no_cn_season
+                            )
+                            _base_ok, _base_exact = has_exact_match(
+                                alt_results, _base_prepared, search_year
+                            )
+                            if _base_ok:
+                                logger.info(
+                                    f"剥离季后缀找到完全匹配: "
+                                    f"{_base_exact.get('name', _base_exact.get('title'))}"
+                                )
+                                results = [_base_exact]
+                                search_term = _base_no_cn_season
+                                prepared_search_term = _base_prepared
+                            else:
+                                results = alt_results[:5]
+                                logger.info(
+                                    f"剥离季后缀搜索返回 {len(results)} 个结果"
+                                )
 
                 # 备选策略1.5：剥离尾部续集数字变体（"Spy Kids 1" -> "Spy Kids"）
                 # 续集号是否在 TMDB 收录名里不确定：Spider-Man 2 收录名含 2、
@@ -7188,6 +7324,10 @@ class VideoRenamer:
                     and all(
                         str(r.get("first_air_date") or r.get("release_date") or "")[:4]
                         != _tgt_year
+                        # ⚙ 本季播出年份命中目标年（_season_year_boost > 0，
+                        # 如 Signal S02 2026 属于 2016 开播的《信号》）
+                        # 不算年份不符，不能被父目录同名/无关目录劫走
+                        and not (r.get("_season_year_boost") or 0)
                         for r in _cur_matches
                     )
                 )
@@ -7213,13 +7353,44 @@ class VideoRenamer:
                             return_all=True,
                         )
                         if _p_exact:
-                            results = _p_matches
-                            search_term = parent_name
-                            metadata["show_name"] = parent_name
-                            logger.info(
-                                f"主搜索无精确匹配，父目录名 '{parent_name}' 精确命中，"
-                                f"改用: {_p_matches[0].get('name') or _p_matches[0].get('title')}"
-                            )
+                            # ⚙ 父目录名命中的条目也要过集数容量硬约束：
+                            # 目录可能是旧识别残留（如 Signal.S02E08 放在
+                            # 只有 1 集的《豆豆与夸克》目录下），装不下
+                            # 当前集号时不得覆盖文件名的精确匹配
+                            _p_keep = []
+                            for _pm in _p_matches:
+                                _pm_ok = True
+                                if (
+                                    (_pm.get("media_type") or media_type_hint)
+                                    == "tv"
+                                    and media_type_hint == "tv"
+                                    and _pm.get("id")
+                                ):
+                                    try:
+                                        _pm_can = self._entry_can_hold_episode(
+                                            _pm["id"], metadata
+                                        )
+                                    except Exception:
+                                        _pm_can = None
+                                    if _pm_can is False:
+                                        _pm_ok = False
+                                if _pm_ok:
+                                    _p_keep.append(_pm)
+                            if _p_keep:
+                                _p_matches = _p_keep
+                                results = _p_matches
+                                search_term = parent_name
+                                metadata["show_name"] = parent_name
+                                logger.info(
+                                    f"主搜索无精确匹配，父目录名 '{parent_name}' 精确命中，"
+                                    f"改用: {_p_matches[0].get('name') or _p_matches[0].get('title')}"
+                                )
+                            else:
+                                logger.info(
+                                    f"父目录名 '{parent_name}' 命中条目集数容量"
+                                    f"装不下 S{metadata.get('season')}E{metadata.get('episode')}"
+                                    f"，不覆盖当前识别结果"
+                                )
 
             # 电影目录上下文 + 只有季号无集号（如 "怪谈新耳袋：第二季 (2003)"）：
             # 电影系列常以"第N季"作副标题（TMDB 把"怪谈新耳袋：第一季"收录为 movie），
@@ -7812,6 +7983,7 @@ class VideoRenamer:
                 metadata["genres"] = [
                     genre["name"] for genre in details.get("genres", [])
                 ]
+                self._apply_tmdb_taxonomy_to_metadata(metadata, details)
                 metadata["original_name"] = details.get("original_name", "")
                 metadata["original_language"] = details.get("original_language", "")
                 metadata["adult"] = details.get("adult", False)
@@ -8014,6 +8186,7 @@ class VideoRenamer:
                 metadata["genres"] = [
                     genre["name"] for genre in details.get("genres", [])
                 ]
+                self._apply_tmdb_taxonomy_to_metadata(metadata, details)
                 metadata["original_title"] = details.get("original_title", "")
                 metadata["original_language"] = details.get("original_language", "")
                 metadata["adult"] = details.get("adult", False)

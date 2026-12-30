@@ -29,6 +29,10 @@ from .models import (
     VideoImage,
     VideoListTitleAlias,
     VideoGenre,
+    VideoTag,
+    VideoCollection,
+    VideoCollectionItem,
+    VideoRating,
     VideoPeople,
     UserVideoRecord,
     RelationType,
@@ -49,7 +53,9 @@ MEDIA_BATCH_PRECHECK = 5
 class EmyaService:
     """emya 入库服务"""
 
-    _FOLDER_REGEX = re.compile(r'^(.+?) \((\d{4})\) \{tmdbid=(\d+)\}$')
+    # 年可省略：renamer 在年份未知时会生成不带 (Year) 的目录名，
+    # 如 ``Title {tmdbid=123}``；仍然必须带 {tmdbid=...}。
+    _FOLDER_REGEX = re.compile(r'^(.+?)(?: \((\d{4})\))? \{tmdbid=(\d+)\}$')
 
     def __init__(self, default_user_id: Optional[int] = None):
         """
@@ -919,6 +925,16 @@ class EmyaService:
                         VideoImage.relation_type == RelationType.VIDEO_LIST,
                         VideoImage.relation_id == list_id,
                     ).delete(synchronize_session=False)
+                    # 清理作品级标签、合集归属与评分
+                    session.query(VideoTag).filter(
+                        VideoTag.video_list_id == list_id
+                    ).delete(synchronize_session=False)
+                    session.query(VideoCollectionItem).filter(
+                        VideoCollectionItem.video_list_id == list_id
+                    ).delete(synchronize_session=False)
+                    session.query(VideoRating).filter(
+                        VideoRating.video_list_id == list_id
+                    ).delete(synchronize_session=False)
                     video_list = session.get(VideoList, list_id)
                     if video_list:
                         session.delete(video_list)
@@ -1350,6 +1366,255 @@ class EmyaService:
         self._merge_peoples(session, video_list, entries)
 
     # ============================================================
+    # TMDB 分类/标签/合集/评分（与 go-emya admin/taxonomy.go 对齐）
+    # ============================================================
+
+    @staticmethod
+    def _normalize_genre_names(genres: Any) -> List[str]:
+        names: List[str] = []
+        if not isinstance(genres, (list, tuple)):
+            return names
+        for item in genres:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+            elif isinstance(item, str):
+                name = item.strip()
+            elif item is None:
+                name = ""
+            else:
+                name = str(item).strip()
+            if name and name not in names:
+                names.append(name)
+        return names
+
+    @staticmethod
+    def _extract_tmdb_keywords(raw: Any) -> List[Dict[str, Any]]:
+        """归一化 TMDB keywords：电影为 {"keywords": [...]}，剧集为 {"results": [...]}。"""
+        if isinstance(raw, dict):
+            inner = raw.get("keywords")
+            if inner is None:
+                inner = raw.get("results")
+            raw = inner if isinstance(inner, list) else []
+        if not isinstance(raw, (list, tuple)):
+            return []
+        out: List[Dict[str, Any]] = []
+        for item in raw:
+            if isinstance(item, dict):
+                name = str(item.get("name") or "").strip()
+                if name:
+                    out.append({"id": item.get("id"), "name": name})
+            elif isinstance(item, str):
+                name = item.strip()
+                if name:
+                    out.append({"id": None, "name": name})
+        return out
+
+    @staticmethod
+    def _extract_collection(details: Dict[str, Any]) -> Optional[Tuple[str, str]]:
+        col = details.get("belongs_to_collection")
+        if not isinstance(col, dict):
+            col = details.get("collection")
+        if isinstance(col, dict):
+            cid = col.get("id")
+            name = str(col.get("name") or "").strip()
+            if cid not in (None, "", 0, "0"):
+                return str(cid).strip(), name
+        cid = details.get("collection_id")
+        if cid not in (None, "", 0, "0"):
+            return str(cid).strip(), str(details.get("collection_name") or "").strip()
+        return None
+
+    def _replace_video_tags(
+        self,
+        session: Session,
+        video_list_id: int,
+        keywords: List[Dict[str, Any]],
+    ) -> bool:
+        """用 TMDB keywords 覆盖一条影片的 video_tag；名称集合没变时不写库。"""
+        want: Dict[str, str] = {}
+        for kw in keywords:
+            name = str(kw.get("name") or "").strip()
+            if not name:
+                continue
+            kw_id = kw.get("id")
+            key = str(kw_id).strip() if kw_id not in (None, "", 0, "0") else name
+            want[key] = name
+
+        old = (
+            session.query(VideoTag)
+            .filter(VideoTag.video_list_id == video_list_id)
+            .all()
+        )
+        if len(old) == len(want) and all(
+            want.get(str(row.tmdb_id)) == row.name for row in old
+        ):
+            return False
+
+        for row in old:
+            session.delete(row)
+        if old:
+            session.flush()
+        for tmdb_id, name in want.items():
+            session.add(
+                VideoTag(video_list_id=video_list_id, tmdb_id=tmdb_id, name=name)
+            )
+        session.flush()
+        return True
+
+    def _sync_list_collection(
+        self,
+        session: Session,
+        video_list: VideoList,
+        collection: Optional[Tuple[str, str]],
+    ) -> bool:
+        """把电影挂到 TMDB 合集；没有合集时移除旧关联。"""
+        if not collection:
+            deleted = (
+                session.query(VideoCollectionItem)
+                .filter(VideoCollectionItem.video_list_id == video_list.id)
+                .delete(synchronize_session=False)
+            )
+            return deleted > 0
+
+        tmdb_id, name = collection
+        col = (
+            session.query(VideoCollection)
+            .filter(VideoCollection.tmdb_id == tmdb_id)
+            .first()
+        )
+        changed = False
+        if col is None:
+            col = VideoCollection(tmdb_id=tmdb_id, name=name or "")
+            session.add(col)
+            session.flush()
+            changed = True
+        elif name and col.name != name:
+            col.name = name
+            changed = True
+
+        link = (
+            session.query(VideoCollectionItem)
+            .filter(
+                VideoCollectionItem.collection_id == col.id,
+                VideoCollectionItem.video_list_id == video_list.id,
+            )
+            .first()
+        )
+        if link is None:
+            session.add(
+                VideoCollectionItem(
+                    collection_id=col.id, video_list_id=video_list.id
+                )
+            )
+            changed = True
+        deleted = (
+            session.query(VideoCollectionItem)
+            .filter(
+                VideoCollectionItem.video_list_id == video_list.id,
+                VideoCollectionItem.collection_id != col.id,
+            )
+            .delete(synchronize_session=False)
+        )
+        if deleted:
+            changed = True
+        if changed:
+            session.flush()
+        return changed
+
+    def _apply_list_rating(
+        self,
+        session: Session,
+        video_list_id: int,
+        details: Dict[str, Any],
+        source: str = "tmdb",
+    ) -> bool:
+        raw = details.get("vote_average")
+        if raw is None:
+            raw = details.get("rating")
+        try:
+            rating = float(raw)
+        except (TypeError, ValueError):
+            return False
+        if rating <= 0:
+            return False
+        try:
+            votes = int(details.get("vote_count") or details.get("votes") or 0)
+        except (TypeError, ValueError):
+            votes = 0
+
+        row = (
+            session.query(VideoRating)
+            .filter(
+                VideoRating.video_list_id == video_list_id,
+                VideoRating.source == source,
+            )
+            .first()
+        )
+        if row is None:
+            session.add(
+                VideoRating(
+                    video_list_id=video_list_id,
+                    source=source,
+                    rating=rating,
+                    votes=votes,
+                )
+            )
+            session.flush()
+            return True
+        if row.rating == rating and int(row.votes or 0) == votes:
+            return False
+        row.rating = rating
+        row.votes = votes
+        session.flush()
+        return True
+
+    def _apply_tmdb_taxonomy(
+        self,
+        session: Session,
+        video_list: VideoList,
+        details: Dict[str, Any],
+        collection_complete: bool = False,
+    ) -> None:
+        """把 TMDB details 里的分类、关键词标签、合集、评分同步到库。
+
+        - genres 继续写 video_list.genres（字符串数组），同时补 video_genre；
+        - keywords 写 video_tag（VideoListID + TmdbID 唯一）；
+        - 电影合集写 video_collection + video_collection_item；
+        - vote_average/vote_count 写 video_rating（source=tmdb，0 分不覆盖）。
+        """
+        if not details or not isinstance(details, dict):
+            return
+
+        if details.get("genres"):
+            raw_genres = details.get("genres")
+            names = self._normalize_genre_names(raw_genres)
+            if names:
+                if video_list.genres != names:
+                    video_list.genres = names
+                    session.flush()
+                self.create_genres_from_list(session, raw_genres)
+
+        if "keywords" in details and details.get("keywords") is not None:
+            self._replace_video_tags(
+                session,
+                video_list.id,
+                self._extract_tmdb_keywords(details.get("keywords")),
+            )
+
+        if video_list.video_type == VideoType.MOVIE:
+            if collection_complete or any(
+                k in details
+                for k in ("belongs_to_collection", "collection", "collection_id")
+            ):
+                self._sync_list_collection(
+                    session, video_list, self._extract_collection(details)
+                )
+        elif collection_complete:
+            self._sync_list_collection(session, video_list, None)
+
+        self._apply_list_rating(session, video_list.id, details)
+
+    # ============================================================
     # TMDB 富信息补全（与 ImportMedia.ts 一致）
     # ============================================================
 
@@ -1392,8 +1657,9 @@ class EmyaService:
             if entries:
                 self._merge_peoples(session, video_list, entries)
 
-            if details.get('genres'):
-                self.create_genres_from_list(session, details['genres'])
+            self._apply_tmdb_taxonomy(
+                session, video_list, details, collection_complete=True
+            )
 
             logger.info(f"TMDB 富信息写入成功: {video_list.title} (id={video_list.id})")
         except Exception as e:
@@ -1602,12 +1868,14 @@ class EmyaService:
                     tmdb_data["backdrop_path"]
                 )
 
-            # 1.5 创建类型记录
-            if tmdb_data.get("genres"):
-                self.create_genres_from_list(session, tmdb_data["genres"])
-
-            # 1.6 演职人员（role/type 写入 peoples，video_people.type 同步）
+            # 1.5 演职人员（role/type 写入 peoples，video_people.type 同步）
             self._apply_peoples_from_tmdb_data(session, video_list, tmdb_data)
+
+            # 1.6 分类/标签/合集/评分
+            try:
+                self._apply_tmdb_taxonomy(session, video_list, tmdb_data)
+            except Exception as e:
+                logger.warning(f"TMDB 分类/标签写入失败 (video_list id={video_list.id}): {e}")
 
             # 2. 创建季和集
             seasons_data = tmdb_data.get("seasons", [])
@@ -1750,12 +2018,14 @@ class EmyaService:
                         tmdb_data["backdrop_path"]
                     )
 
-            # 1.5 创建类型记录
-            if tmdb_data.get("genres"):
-                self.create_genres_from_list(session, tmdb_data["genres"])
-
-            # 1.6 演职人员（role/type 写入 peoples，video_people.type 同步）
+            # 1.5 演职人员（role/type 写入 peoples，video_people.type 同步）
             self._apply_peoples_from_tmdb_data(session, video_list, tmdb_data)
+
+            # 1.6 分类/标签/合集/评分
+            try:
+                self._apply_tmdb_taxonomy(session, video_list, tmdb_data)
+            except Exception as e:
+                logger.warning(f"TMDB 分类/标签写入失败 (video_list id={video_list.id}): {e}")
 
             # 2. 添加媒体资源（电影直接关联 video_list；批量预分类 → 零次无效 INSERT）
             if media_files:
@@ -1843,6 +2113,10 @@ class EmyaService:
             "cast": metadata.get("cast") or [],
             "crew": metadata.get("crew") or [],
             "tagline": metadata.get("tagline"),
+            "keywords": metadata.get("keywords"),
+            "belongs_to_collection": metadata.get("belongs_to_collection"),
+            "vote_average": metadata.get("rating") or metadata.get("vote_average"),
+            "vote_count": metadata.get("vote_count"),
         }
 
         # 构建媒体文件信息
@@ -1968,12 +2242,12 @@ class EmyaService:
                 break
 
         if folder_idx is None:
-            logger.warning(f"folder_parts 中未找到 Title (Year) {{tmdbid=xxx}} 格式: {folder_parts}")
+            logger.warning(f"folder_parts 中未找到 Title [(Year)] {{tmdbid=xxx}} 格式: {folder_parts}")
             return None
 
         match = self._FOLDER_REGEX.match(folder_parts[folder_idx])
         title = match.group(1).strip()
-        year = match.group(2)
+        year = match.group(2) or ""
         tmdb_id = match.group(3)
 
         if folder_idx > 0:
@@ -2015,6 +2289,17 @@ class EmyaService:
             except Exception as e:
                 logger.warning(f"TMDB 预取失败 (将在事务内跳过富信息): {e}")
 
+        # 目录名缺年份（renamer 年份未知时不会生成 (Year)）时用 TMDB 日期补回
+        if not year and tmdb_list_details:
+            date_str = (
+                tmdb_list_details.get("first_air_date")
+                or tmdb_list_details.get("release_date")
+                or ""
+            )
+            year_match = re.match(r"(\d{4})", str(date_str))
+            if year_match:
+                year = year_match.group(1)
+
         # ===== 数据库操作 (短事务, 无 HTTP) =====
         with self.db.session_scope() as session:
             library = self.get_or_create_library(session, category_name, "public")
@@ -2028,7 +2313,7 @@ class EmyaService:
                     video_library_id=video_library_id,
                     video_type=video_type,
                     title=title,
-                    date_air=f"{year}-01-01",
+                    date_air=f"{year}-01-01" if year else None,
                     tmdb_id=tmdb_id,
                 )
                 logger.info(f"创建 video_list: {title} (tmdb_id={tmdb_id})")
@@ -2040,6 +2325,16 @@ class EmyaService:
 
                 if tmdb_list_details and (not video_list.description or not video_list.peoples):
                     self._enrich_video_list_from_tmdb(session, video_list, tmdb_list_details)
+                elif tmdb_list_details:
+                    # 已有条目也同步分类/标签/合集/评分，避免历史入库缺少这些信息
+                    try:
+                        self._apply_tmdb_taxonomy(
+                            session, video_list, tmdb_list_details, collection_complete=True
+                        )
+                    except Exception as e:
+                        logger.warning(
+                            f"TMDB 分类/标签写入失败 (video_list id={video_list.id}): {e}"
+                        )
 
             if is_tv:
                 season_obj = self.get_season(session, video_list.id, season_num)

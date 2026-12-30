@@ -322,7 +322,7 @@ class TMDBClient:
         """
         url = f"{self.BASE_URL}/{media_type}/{show_id}"
         params = (
-            {"append_to_response": "videos,images", "language": language}
+            {"append_to_response": "videos,images,keywords", "language": language}
             if not self.api_key.startswith("eyJ")
             else {"language": language}
         )
@@ -502,7 +502,7 @@ class TMDBClient:
     def get_tv_details(
         self,
         tv_id: int,
-        append_to_response: str = "videos,images,credits,content_ratings",
+        append_to_response: str = "videos,images,credits,content_ratings,keywords",
         language: Optional[str] = "zh-CN",
     ) -> Optional[Dict]:
         """获取电视剧的详细信息"""
@@ -517,7 +517,7 @@ class TMDBClient:
     def get_movie_details(
         self,
         movie_id: int,
-        append_to_response: str = "videos,images,credits,content_ratings,reviews",
+        append_to_response: str = "videos,images,credits,content_ratings,reviews,keywords",
         language: Optional[str] = "zh-CN",
     ) -> Optional[Dict]:
         """获取电影的详细信息"""
